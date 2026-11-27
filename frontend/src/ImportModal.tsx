@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Download, AlertCircle, CheckCircle2, Loader2, ShieldCheck, ListMusic } from 'lucide-react';
+import { Download, AlertCircle, CheckCircle2, Loader2, ShieldCheck, ListMusic, Heart } from 'lucide-react';
 import { apiUrl } from './api';
 
 interface ImportedTrack {

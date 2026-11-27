@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Cloud, Compass, Download, Heart, Home, Library, ListMusic, Loader2, LogIn, LogOut,
   MoreHorizontal, Music, Pause, Play, Plus, Search, Settings, SkipBack, SkipForward,
@@ -23,7 +23,8 @@ import {
   apiFetch, cacheGetValue, cacheSet, getStreamPlayUrl, isNativeApp, isStreamTrack,
   loadCatalog, localStreamUrl, prefetchStreamTrack, saveStreamTrack,
   searchCatalogCached, setApiBase, shuffle, trackArtworkUrl,
-  addTasteSeed, fetchWave, loadTasteProfile, recordTasteSkip,
+  addTasteSeed, fetchWave, loadFavorites, loadTasteProfile, recordTasteSkip,
+  removeTasteSeed, saveFavorites, toggleFavoriteTrack,
   type CatalogSource,
 } from './api';
 import {
@@ -89,7 +90,7 @@ function persistArray(key: string, values: string[]): void {
 
 export function App() {
   // ---- UI state ----
-  const [currentTab, setCurrentTab] = useState<'home' | 'search' | 'playlists' | 'catalog'>('home');
+  const [currentTab, setCurrentTab] = useState<'home' | 'search' | 'playlists' | 'favorites' | 'catalog'>('home');
   const [tracks, setTracks] = useState<Track[]>([]);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
@@ -135,7 +136,8 @@ export function App() {
   const [isMuted, setIsMuted] = useState(false);
   const [analyser, setAnalyser] = useState<AnalyserNode | null>(null);
   const [eqSettings, setEqSettings] = useState<EqSettings>(() => loadEqSettings());
-  const [likes, setLikes] = useState<string[]>(() => loadStringArray('openmusic_likes'));
+  const [favorites, setFavorites] = useState<Track[]>(() => loadFavorites());
+  const likes = useMemo(() => favorites.map(t => t.id), [favorites]);
   const [dislikes, setDislikes] = useState<string[]>(() => loadStringArray('openmusic_dislikes'));
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -154,12 +156,32 @@ export function App() {
   const waveLoadingRef = useRef(false);
   const waveExtendGuardRef = useRef(0);
   const tasteSeedSavedRef = useRef<Set<string>>(new Set());
+  const legacyLikesMigratedRef = useRef(false);
 
   const flash = (text: string, timeout = 4200) => {
     setCatalogStatus(text);
     if (statusTimerRef.current) window.clearTimeout(statusTimerRef.current);
     statusTimerRef.current = window.setTimeout(() => setCatalogStatus(''), timeout);
   };
+
+  // One-time migration of the legacy id-only likes list into real favorite tracks.
+  useEffect(() => {
+    if (legacyLikesMigratedRef.current || !tracks.length) return;
+    legacyLikesMigratedRef.current = true;
+    const legacy = loadStringArray('openmusic_likes');
+    if (!legacy.length) return;
+    setFavorites(prev => {
+      const ids = new Set(prev.map(t => t.id));
+      const additions = legacy
+        .map(id => tracks.find(t => t.id === id))
+        .filter((t): t is Track => !!t && !ids.has(t.id));
+      if (!additions.length) return prev;
+      const next = [...prev, ...additions];
+      saveFavorites(next);
+      return next;
+    });
+    try { localStorage.removeItem('openmusic_likes'); } catch { /* ignore */ }
+  }, [tracks]);
 
   // ---- Load session + settings ----
   useEffect(() => {
@@ -267,19 +289,22 @@ export function App() {
   const saveSettings = (next: Partial<AppSettings>) => applyDesign(next);
 
   // ---- API helpers ----
-  const fetchTracks = async () => {
+  const fetchTracks = async (): Promise<Track[]> => {
     try {
       const res = await apiFetch('/api/tracks');
       const data = await res.json();
       if (res.ok && Array.isArray(data)) {
         setTracks(data);
         cacheSet('library', data);
+        return data;
       }
     } catch (err) {
       const cached = cacheGetValue<Track[]>('library');
       if (cached) setTracks(cached);
       console.warn('Failed to fetch tracks:', err);
+      return cached || [];
     }
+    return [];
   };
 
   const fetchPlaylists = async () => {
@@ -662,6 +687,7 @@ export function App() {
 
   const getQueue = (): Track[] => {
     if (activePlaylist) return tracks.filter(t => activePlaylist.trackIds.includes(t.id));
+    if (currentTab === 'favorites') return favorites;
     if (currentTrack && currentTrack.source === 'catalog' && catalog.length) return catalog;
     if (currentTab === 'search') {
       const local = tracks.filter(t => t.title.toLowerCase().includes(searchQuery.toLowerCase()));
@@ -700,9 +726,14 @@ export function App() {
 
   const toggleTrackLike = (track: Track) => {
     const liked = likes.includes(track.id);
-    const next = liked ? likes.filter(id => id !== track.id) : [...likes, track.id];
-    setLikes(next);
-    persistArray('openmusic_likes', next);
+    const next = toggleFavoriteTrack(track);
+    setFavorites(next);
+    saveFavorites(next);
+    if (liked) {
+      removeTasteSeed(track, next);
+    } else {
+      addTasteSeed(track);
+    }
     flash(liked ? 'Убрано из любимых' : `«${track.title}» в любимых`, 2200);
   };
 
@@ -787,6 +818,42 @@ export function App() {
     isWaveModeRef.current = true;
     playTrack(queue[0], queue, true);
     flash(`Волна запущена · ${moodLabel}`, 3200);
+  };
+
+  const startFavoritesWave = async () => {
+    if (!favorites.length) {
+      flash('Добавьте треки в любимое, чтобы запустить волну', 3200);
+      return;
+    }
+    const base = loadTasteProfile();
+    const favoriteArtists = favorites.map(t => t.artist).filter(Boolean);
+    const favoriteGenres = favorites.map(t => t.genre).filter((g): g is string => !!g);
+    const profile = {
+      ...base,
+      seedArtists: Array.from(new Set([...favoriteArtists, ...base.seedArtists])).slice(0, 12),
+      seedGenres: Array.from(new Set([...favoriteGenres, ...base.seedGenres])).slice(0, 12),
+      excludeIds: Array.from(new Set([...base.excludeIds, ...favorites.map(t => t.id)])).slice(-400),
+    };
+    try {
+      const tracks = await fetchWave(profile, 40);
+      const fresh = tracks.filter(t => !dislikes.includes(t.id) && !likes.includes(t.id));
+      if (fresh.length) {
+        isWaveModeRef.current = true;
+        playTrack(fresh[0], fresh, true);
+        flash(`Волна по любимому · ${fresh.length} треков`, 3200);
+        return;
+      }
+    } catch (err) {
+      console.warn('Favorites wave failed:', err);
+    }
+    const fallback = shuffle(favorites.filter(t => !dislikes.includes(t.id)));
+    if (!fallback.length) {
+      flash('Не удалось собрать волну по любимому', 4000);
+      return;
+    }
+    isWaveModeRef.current = true;
+    playTrack(fallback[0], fallback, true);
+    flash('Волна по любимому · любимые треки', 3200);
   };
 
   const handleGenre = (genre: string) => {
@@ -900,7 +967,9 @@ export function App() {
     String(t.genre || '').toLowerCase().includes(catalogQuery)
   );
 
-  const displayList = currentTab === 'catalog'
+  const displayList = currentTab === 'favorites'
+    ? favorites
+    : currentTab === 'catalog'
     ? filteredCatalog
     : currentTab === 'search'
       ? [
@@ -927,6 +996,7 @@ export function App() {
     const isCurrent = currentTrack?.id === track.id;
     const isCatalog = track.source === 'catalog';
     const isSaving = savingIds.includes(track.id);
+    const isFavorite = likes.includes(track.id);
 
     return (
       <div
@@ -986,6 +1056,14 @@ export function App() {
             </>
           )}
           <button
+            onClick={(e) => { e.stopPropagation(); toggleTrackLike(track); }}
+            className={`track-action ${isFavorite ? 'is-liked' : ''}`}
+            title={isFavorite ? 'Убрать из любимого' : 'Добавить в любимое'}
+            aria-pressed={isFavorite}
+          >
+            <Heart size={16} fill={isFavorite ? 'currentColor' : 'none'} />
+          </button>
+          <button
             onClick={(e) => { e.stopPropagation(); playTrack(track); }}
             className={`play-pill ${isCurrent && isPlaying ? 'is-playing' : ''}`}
             title={isCurrent && isPlaying ? 'Пауза' : 'Слушать'}
@@ -1007,18 +1085,22 @@ export function App() {
         ? 'Подборки'
         : currentTab === 'playlists'
           ? 'Медиатека'
-          : 'Главная';
+          : currentTab === 'favorites'
+            ? 'Любимое'
+            : 'Главная';
   const pageSub = activePlaylist
     ? `${activePlaylist.trackIds.length} треков в коллекции`
     : currentTab === 'playlists'
       ? 'Плейлисты и любимые коллекции'
-      : currentTab === 'catalog'
+      : currentTab === 'favorites'
+        ? 'Треки, отмеченные сердечком · волна по вкусу'
+        : currentTab === 'catalog'
         ? 'Чарты, жанры и умный кэш в S3'
         : currentTab === 'search'
           ? 'Поиск по библиотеке и открытому каталогу'
           : 'Моя волна · живой звук · S3 хранилище';
 
-  const navTo = (tab: 'home' | 'search' | 'playlists' | 'catalog') => {
+  const navTo = (tab: 'home' | 'search' | 'playlists' | 'favorites' | 'catalog') => {
     setCurrentTab(tab);
     setActivePlaylist(null);
     setIsMobileMenuOpen(false);
@@ -1096,6 +1178,14 @@ export function App() {
             >
               <Library size={18} />
               <span>Медиатека</span>
+            </button>
+            <button
+              onClick={() => navTo('favorites')}
+              className={`nav-item ${currentTab === 'favorites' && !activePlaylist ? 'active' : ''}`}
+            >
+              <Heart size={18} />
+              <span>Любимое</span>
+              {favorites.length > 0 && <span className="nav-count">{favorites.length}</span>}
             </button>
             <button
               onClick={() => navTo('catalog')}
@@ -1348,6 +1438,49 @@ export function App() {
                   </div>
                 )}
               </div>
+            ) : currentTab === 'favorites' && !activePlaylist ? (
+              <div>
+                <div className="section-head">
+                  <h2 className="section-title">Любимое</h2>
+                  <span className="eyebrow">{favorites.length} треков</span>
+                </div>
+
+                <div className="favorites-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => { void startFavoritesWave(); }}
+                    disabled={!favorites.length}
+                  >
+                    <Waves size={16} />
+                    <span>Запустить волну по Любимому</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-glass"
+                    onClick={() => token ? setIsImportOpen(true) : setIsAuthOpen(true)}
+                  >
+                    <UploadIcon size={16} />
+                    <span>Импортировать плейлист или трек</span>
+                  </button>
+                </div>
+
+                <div className="track-list">
+                  {favorites.length === 0 ? (
+                    <div className="empty">
+                      <div className="empty-icon">
+                        <Heart size={30} />
+                      </div>
+                      <p className="empty-title">Любимых треков пока нет</p>
+                      <p className="empty-text">
+                        Нажмите сердечко у трека или импортируйте плейлист — он появится здесь.
+                      </p>
+                    </div>
+                  ) : (
+                    favorites.map((track, index) => renderTrackRow(track, index))
+                  )}
+                </div>
+              </div>
             ) : (
               <div>
                 {activePlaylist && (
@@ -1548,6 +1681,14 @@ export function App() {
           <span>Медиатека</span>
         </button>
         <button
+          onClick={() => navTo('favorites')}
+          className={currentTab === 'favorites' && !activePlaylist ? 'active' : ''}
+        >
+          <Heart size={22} />
+          <span>Любимое</span>
+          {favorites.length > 0 && <span className="nav-count">{favorites.length}</span>}
+        </button>
+        <button
           onClick={() => navTo('catalog')}
           className={currentTab === 'catalog' ? 'active' : ''}
         >
@@ -1662,11 +1803,28 @@ export function App() {
           isOpen={isImportOpen}
           onClose={() => setIsImportOpen(false)}
           token={token}
-          onTrackImported={() => {
-            void fetchTracks();
-            void fetchPlaylists();
-            setActivePlaylist(null);
-            setCurrentTab('home');
+          defaultAddToFavorites={currentTab === 'favorites'}
+          onTrackImported={(addToFavorites) => {
+            const knownIds = new Set(tracks.map(t => t.id));
+            void (async () => {
+              const latest = await fetchTracks();
+              void fetchPlaylists();
+              if (addToFavorites === true) {
+                const fresh = latest.filter(t => !knownIds.has(t.id));
+                if (fresh.length) {
+                  fresh.forEach(track => addTasteSeed(track));
+                  setFavorites(prev => {
+                    const ids = new Set(prev.map(t => t.id));
+                    const next = [...prev, ...fresh.filter(t => !ids.has(t.id))];
+                    saveFavorites(next);
+                    return next;
+                  });
+                  flash(`Добавлено в любимое · ${fresh.length}`, 3200);
+                }
+              }
+              setActivePlaylist(null);
+              setCurrentTab(addToFavorites === true ? 'favorites' : 'home');
+            })();
           }}
         />
       )}
