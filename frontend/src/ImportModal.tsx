@@ -30,7 +30,8 @@ interface ImportModalProps {
   isOpen: boolean;
   onClose: () => void;
   token: string;
-  onTrackImported: () => void;
+  defaultAddToFavorites?: boolean;
+  onTrackImported: (addToFavorites?: boolean) => void;
 }
 
 type ProgressStage = 'meta' | 'upload';
@@ -50,6 +51,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   isOpen,
   onClose,
   token,
+  defaultAddToFavorites = false,
   onTrackImported,
 }) => {
   const [query, setQuery] = useState('');
@@ -58,6 +60,11 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   const [jobId, setJobId] = useState<string | null>(null);
   const [progress, setProgress] = useState<ImportProgress | null>(null);
   const [summary, setSummary] = useState<ImportSummary | null>(null);
+  const [addToFavorites, setAddToFavorites] = useState(Boolean(defaultAddToFavorites));
+
+  useEffect(() => {
+    if (isOpen) setAddToFavorites(Boolean(defaultAddToFavorites));
+  }, [isOpen, defaultAddToFavorites]);
 
   // Real progress is polled from the backend job while yt-dlp is downloading.
   useEffect(() => {
@@ -85,7 +92,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
             playlistTitle: data.playlist?.title,
             first: undefined,
           });
-          onTrackImported();
+          onTrackImported(addToFavorites);
           window.setTimeout(() => {
             setSummary(null);
             setProgress(null);
@@ -111,7 +118,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       cancelled = true;
       window.clearInterval(interval);
     };
-  }, [jobId, loading, token, onClose, onTrackImported]);
+  }, [jobId, loading, token, onClose, onTrackImported, addToFavorites]);
 
   if (!isOpen) return null;
 
@@ -215,6 +222,20 @@ export const ImportModal: React.FC<ImportModalProps> = ({
               ))}
               <span className="service-badge service-badge-more">и др.</span>
             </div>
+
+            <label className="glass-checkbox import-favorites-check">
+              <input
+                type="checkbox"
+                checked={addToFavorites}
+                disabled={loading}
+                onChange={(e) => setAddToFavorites(e.target.checked)}
+              />
+              <span className="glass-checkbox-box" aria-hidden="true" />
+              <span className="glass-checkbox-label">
+                <Heart size={14} />
+                Сразу добавить в Любимое
+              </span>
+            </label>
 
             <div className="import-note">
               <ShieldCheck size={15} style={{ flexShrink: 0 }} />
