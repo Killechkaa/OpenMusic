@@ -1635,7 +1635,7 @@ export function App() {
                       checked={autoOffline}
                       onChange={(e) => toggleAutoOffline(e.target.checked)}
                     />
-                    <span>Автоскачивать новые лайки</span>
+                    <span>Автоскачивание новых лайков</span>
                   </label>
                 </div>
 
@@ -1985,6 +1985,11 @@ export function App() {
               void fetchPlaylists();
               if (addToFavorites === true) {
                 const fresh = latest.filter(t => !knownIds.has(t.id));
+                if (addToFavorites === true && fresh.length > 0) {
+                  void downloadAllFavoritesOffline(fresh, streamUrlFor, setOfflineProgress)
+                    .then(() => refreshOfflineMeta())
+                    .catch(() => {});
+                }
                 if (fresh.length) {
                   fresh.forEach(track => addTasteSeed(track));
                   setFavorites(prev => {
