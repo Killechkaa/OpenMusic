@@ -476,6 +476,54 @@ function pushUnique(list: string[], value: string, max: number): string[] {
   return [value, ...list.filter((item) => item.toLowerCase() !== key)].slice(0, max);
 }
 
+// ---------------------------------------------------------------------------
+// "Любимое": full track snapshots stored locally, so the collection survives
+// offline and does not depend on the backend library.
+// ---------------------------------------------------------------------------
+
+const FAVORITES_KEY = 'openmusic_favorites_v1';
+const FAVORITES_LIMIT = 200;
+
+export function loadFavorites(): Track[] {
+  try {
+    const raw = localStorage.getItem(FAVORITES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: Track[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const track = item as Track;
+      if (typeof track.id !== 'string' || !track.id) continue;
+      if (seen.has(track.id)) continue;
+      seen.add(track.id);
+      out.push(track);
+      if (out.length >= FAVORITES_LIMIT) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function saveFavorites(tracks: Track[]): void {
+  try {
+    localStorage.setItem(FAVORITES_KEY, JSON.stringify(tracks.slice(0, FAVORITES_LIMIT)));
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+/** Toggle a track in the local "Любимое" collection and persist it. */
+export function toggleFavoriteTrack(track: Track): Track[] {
+  const current = loadFavorites();
+  const exists = current.some((item) => item.id === track.id);
+  const next = exists ? current.filter((item) => item.id !== track.id) : [track, ...current];
+  saveFavorites(next);
+  return next;
+}
+
 /** Remember a liked/saved track's artist and genre as wave seeds. */
 export function addTasteSeed(track: Track): TasteProfile {
   const profile = loadTasteProfile();
@@ -483,6 +531,35 @@ export function addTasteSeed(track: Track): TasteProfile {
   const genre = String(track.genre || '').trim();
   if (artist) profile.seedArtists = pushUnique(profile.seedArtists, artist, TASTE_SEED_LIMIT);
   if (genre) profile.seedGenres = pushUnique(profile.seedGenres, genre, TASTE_SEED_LIMIT);
+  // A liked track must never stay excluded from the wave.
+  if (track.id) profile.excludeIds = profile.excludeIds.filter((id) => id !== track.id);
+  saveTasteProfile(profile);
+  return profile;
+}
+
+/**
+ * Drop a seed when no remaining favourite still needs it, and un-exclude the
+ * track so it can return to "Моя волна" and recommendations.
+ */
+export function removeTasteSeed(track: Track, remainingFavorites: Track[]): TasteProfile {
+  const profile = loadTasteProfile();
+  const artist = String(track.artist || '').trim();
+  const genre = String(track.genre || '').trim();
+  const stillUsed = (value: string, field: 'artist' | 'genre'): boolean =>
+    remainingFavorites.some(
+      (item) => String(item[field] || '').trim().toLowerCase() === value.toLowerCase(),
+    );
+  if (artist && !stillUsed(artist, 'artist')) {
+    profile.seedArtists = profile.seedArtists.filter(
+      (item) => item.toLowerCase() !== artist.toLowerCase(),
+    );
+  }
+  if (genre && !stillUsed(genre, 'genre')) {
+    profile.seedGenres = profile.seedGenres.filter(
+      (item) => item.toLowerCase() !== genre.toLowerCase(),
+    );
+  }
+  if (track.id) profile.excludeIds = profile.excludeIds.filter((id) => id !== track.id);
   saveTasteProfile(profile);
   return profile;
 }
