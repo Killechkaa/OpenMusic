@@ -11,6 +11,8 @@ import { authenticateToken, AuthRequest } from './authMiddleware.js';
 import { ensureYtDlpBinary, createYtDlp } from './ytdlp.js';
 import { resolveNetworkChannel, networkArgs, searchCandidates, shortError } from './downloader.js';
 import { audioContentType, checkAudioMagicBytes } from './audio.js';
+import { searchTracks, StreamTrack } from './metadataService.js';
+import { buildCacheKey, cacheTrackToS3 } from './streamService.js';
 
 const router = Router();
 export const progressRouter = Router();
@@ -66,6 +68,10 @@ const importLimiter = rateLimit({
 export interface TrackInfo {
   title: string;
   artist: string;
+  /** Duration in seconds. */
+  duration?: number;
+  artwork?: string;
+  album?: string;
 }
 
 interface WorkItem {
@@ -709,6 +715,189 @@ function playlistTitleFromEntries(entries: any[], fallback: string): string {
   return fallback;
 }
 
+// ---------------------------------------------------------------------------
+// Yandex Music collection parsing
+// ---------------------------------------------------------------------------
+
+function yandexArtwork(raw: unknown): string | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  let value = raw.trim().replace(/%%|\{size\}/g, '400x400');
+  if (value.startsWith('//')) value = `https:${value}`;
+  else if (!/^https?:\/\//i.test(value)) value = `https://${value}`;
+  return value;
+}
+
+function yandexTrackInfo(track: any, fallbackAlbum = ''): TrackInfo | null {
+  if (!track || typeof track !== 'object') return null;
+  const title = cleanMetaText(track.title || track.name || '');
+  if (!title) return null;
+  const artist = cleanMetaText(
+    track.artists?.[0]?.name || track.artist?.name || track.artist || ''
+  );
+  const durationMs = Number(track.durationMs ?? track.duration_ms ?? 0);
+  const duration = Number.isFinite(durationMs) && durationMs > 0
+    ? Math.round(durationMs / 1000)
+    : undefined;
+  const album = cleanMetaText(
+    track.albums?.[0]?.title || track.album?.title || track.album || fallbackAlbum
+  );
+  return {
+    title,
+    artist: artist || 'Неизвестный исполнитель',
+    duration,
+    artwork: yandexArtwork(track.coverUri || track.cover_uri || track.artwork),
+    album: album || undefined,
+  };
+}
+
+function extractYandexFromJson(data: any, limit: number): TrackInfo[] {
+  const found: TrackInfo[] = [];
+  const seen = new Set<string>();
+  const push = (track: any, album = '') => {
+    const info = yandexTrackInfo(track, album);
+    if (!info || found.length >= limit) return;
+    const key = `${info.artist}::${info.title}`.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    found.push(info);
+  };
+
+  const playlist = data?.playlist || data?.result?.playlist;
+  const albumTitle = cleanMetaText(
+    playlist?.title || data?.album?.title || data?.result?.album?.title || ''
+  );
+  const tracks = Array.isArray(playlist?.tracks) ? playlist.tracks : [];
+  for (const entry of tracks) push(entry?.track || entry, albumTitle);
+
+  const volumes = playlist?.volumes || data?.album?.volumes || data?.result?.album?.volumes;
+  if (Array.isArray(volumes)) {
+    for (const volume of volumes) {
+      if (!Array.isArray(volume)) continue;
+      for (const track of volume) push(track, albumTitle);
+    }
+  }
+
+  if (!found.length) {
+    const stack: any[] = [data];
+    let guard = 0;
+    while (stack.length && found.length < limit && guard < 5000) {
+      const node = stack.pop();
+      guard += 1;
+      if (!node || typeof node !== 'object') continue;
+      if (Array.isArray(node)) {
+        for (const entry of node) stack.push(entry);
+        continue;
+      }
+      if (node.durationMs && Array.isArray(node.artists)) push(node, albumTitle);
+      for (const value of Object.values(node)) {
+        if (value && typeof value === 'object') stack.push(value);
+      }
+    }
+  }
+
+  return found.slice(0, limit);
+}
+
+function extractYandexFromHtml(html: string, limit: number): TrackInfo[] {
+  const candidates: string[] = [];
+  const nextData = html.match(/<script[^>]+id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i);
+  if (nextData) candidates.push(nextData[1]);
+  for (const match of html.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    candidates.push(match[1]);
+  }
+  for (const match of html.matchAll(/<script[^>]+type=["']application\/json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    candidates.push(match[1]);
+  }
+
+  for (const raw of candidates) {
+    try {
+      const parsed = JSON.parse(raw.replace(/\\u002F/gi, '/').trim());
+      const tracks = extractYandexFromJson(parsed, limit);
+      if (tracks.length) return tracks;
+    } catch {}
+  }
+
+  const state = html.match(/__INITIAL_STATE__\s*=\s*(\{[\s\S]*?\});/);
+  if (state) {
+    try {
+      const tracks = extractYandexFromJson(JSON.parse(state[1]), limit);
+      if (tracks.length) return tracks;
+    } catch {}
+  }
+
+  return [];
+}
+
+async function fetchYandexJson(url: URL): Promise<string> {
+  await assertPublicUrl(url);
+  const timer = withTimeout(PAGE_FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': BROWSER_UA,
+        'Accept': 'application/json',
+        'Accept-Language': 'ru,en;q=0.9',
+        'Referer': 'https://music.yandex.ru/',
+        'X-Retpath-Y': 'https://music.yandex.ru/',
+      },
+      signal: timer.signal,
+    });
+    if (!res.ok) throw new MetadataError(`Яндекс Музыка ответила HTTP ${res.status}`);
+    const text = await res.text();
+    if (text.length > MAX_PAGE_BYTES) throw new MetadataError('Ответ Яндекс Музыки слишком большой');
+    return text;
+  } catch (err) {
+    if (err instanceof MetadataError) throw err;
+    if ((err as any)?.name === 'AbortError') {
+      throw new MetadataError('Яндекс Музыка не ответила за 5 секунд');
+    }
+    throw new MetadataError('Не удалось получить данные Яндекс Музыки');
+  } finally {
+    timer.clear();
+  }
+}
+
+async function fetchYandexCollection(url: URL): Promise<{ title: string; items: TrackInfo[] }> {
+  const limit = MAX_PLAYLIST_TRACKS;
+  let handler: URL | null = null;
+  const playlistMatch = url.pathname.match(/\/users\/([^/]+)\/playlists\/(\d+)/i);
+  const albumMatch = url.pathname.match(/\/album\/(\d+)/i);
+
+  if (playlistMatch) {
+    handler = new URL('https://music.yandex.ru/handlers/playlist.jsx');
+    handler.searchParams.set('owner', decodeURIComponent(playlistMatch[1]));
+    handler.searchParams.set('kinds', playlistMatch[2]);
+    handler.searchParams.set('lang', 'ru');
+  } else if (albumMatch) {
+    handler = new URL('https://music.yandex.ru/handlers/album.jsx');
+    handler.searchParams.set('albumId', albumMatch[1]);
+    handler.searchParams.set('lang', 'ru');
+  }
+
+  if (handler) {
+    try {
+      const data = JSON.parse(await fetchYandexJson(handler));
+      const items = extractYandexFromJson(data, limit);
+      if (items.length) {
+        const title = cleanMetaText(
+          data?.playlist?.title || data?.album?.title || data?.result?.album?.title || ''
+        );
+        return { title: title || 'Яндекс Музыка', items };
+      }
+    } catch (err) {
+      console.warn('[Import] Yandex handler failed:', shortError(err));
+    }
+  }
+
+  const html = await fetchTextSafe(url, 'text/html,application/xhtml+xml');
+  const items = extractYandexFromHtml(html, limit);
+  if (!items.length) {
+    throw new MetadataError('Не удалось получить треки Яндекс Музыки');
+  }
+  const rawTitle = readMeta(html, ['og:title', 'twitter:title', 'title']) || readTitleTag(html);
+  return { title: cleanMetaText(rawTitle) || 'Яндекс Музыка', items };
+}
+
 async function buildImportPlan(query: string): Promise<ImportPlan> {
   // Plain text search: one track.
   if (!/^https?:\/\//i.test(query)) {
@@ -726,6 +915,20 @@ async function buildImportPlan(query: string): Promise<ImportPlan> {
   const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   const sourceUrl = url.toString();
   const direct = directHosts.some((allowed) => hostMatches(host, allowed));
+
+  // Yandex Music exposes full collections through its own JSON handlers.
+  if (
+    (hostMatches(host, 'music.yandex.ru') || hostMatches(host, 'music.yandex.com')) &&
+    isCollectionUrl(url)
+  ) {
+    const collection = await fetchYandexCollection(url);
+    const items: WorkItem[] = collection.items.slice(0, MAX_PLAYLIST_TRACKS).map((info) => ({
+      target: `ytsearch1:${`${info.artist} - ${info.title}`.slice(0, 300)}`,
+      sourceUrl,
+      hint: info,
+    }));
+    return { items, playlistTitle: collection.title };
+  }
 
   // Direct-service playlists/albums: let yt-dlp enumerate the entries.
   if (direct && isCollectionUrl(url)) {
@@ -813,6 +1016,132 @@ async function buildImportPlan(query: string): Promise<ImportPlan> {
 
   // Single track (direct URL, closed-service track URL, or plain text).
   return { items: [await resolveTarget(query)] };
+}
+
+// ---------------------------------------------------------------------------
+// Instant collection import (stream tracks)
+// ---------------------------------------------------------------------------
+
+function workItemInfo(item: WorkItem): TrackInfo {
+  if (item.hint) return item.hint;
+  const meta = item.metadata;
+  const duration = Number(meta?.duration);
+  return {
+    title: cleanText(meta?.title, 'Трек без названия'),
+    artist: cleanText(
+      meta?.artist || meta?.uploader || meta?.channel || meta?.creator,
+      'Неизвестный исполнитель'
+    ),
+    duration: Number.isFinite(duration) && duration > 0 ? Math.round(duration) : undefined,
+    artwork: typeof meta?.thumbnail === 'string' ? meta.thumbnail : undefined,
+  };
+}
+
+function pickStreamMatch(base: TrackInfo, results: StreamTrack[]): StreamTrack | null {
+  if (!results.length) return null;
+  const norm = (value: string) => value.toLowerCase().replace(/[^a-z0-9а-яё]+/gi, ' ').trim();
+  const wantTitle = norm(base.title);
+  const wantArtist = norm(base.artist);
+  for (const result of results) {
+    const title = norm(result.title || '');
+    const artist = norm(result.artist || '');
+    if (title && wantTitle && (title === wantTitle || title.includes(wantTitle) || wantTitle.includes(title))) {
+      if (!wantArtist || !artist || artist.includes(wantArtist) || wantArtist.includes(artist)) {
+        return result;
+      }
+    }
+  }
+  return results[0];
+}
+
+async function enrichPlanItems(
+  items: WorkItem[],
+  onProgress?: (done: number, total: number) => void
+): Promise<TrackInfo[]> {
+  const infos: TrackInfo[] = [];
+
+  for (let start = 0; start < items.length; start += 10) {
+    const batch = items.slice(start, start + 10);
+    const batchInfos = await Promise.all(batch.map(async (item) => {
+      const base = workItemInfo(item);
+      const hasDuration = typeof base.duration === 'number' && base.duration > 0;
+      if (base.artwork && hasDuration) return base;
+      try {
+        const query = `${base.artist} - ${base.title}`.slice(0, 240);
+        const results = await searchTracks(query, 3);
+        const match = pickStreamMatch(base, results);
+        if (!match) return base;
+        return {
+          title: base.title || match.title,
+          artist: base.artist && base.artist !== 'Неизвестный исполнитель' ? base.artist : match.artist,
+          duration: hasDuration ? base.duration : match.duration || undefined,
+          artwork: base.artwork || match.coverUrl || undefined,
+          album: base.album || match.album || undefined,
+        } satisfies TrackInfo;
+      } catch {
+        return base;
+      }
+    }));
+    infos.push(...batchInfos);
+    onProgress?.(Math.min(start + batch.length, items.length), items.length);
+  }
+
+  items.forEach((item, index) => {
+    if (infos[index]) item.hint = infos[index];
+  });
+  return infos;
+}
+
+function saveStreamImportTrack(info: TrackInfo, item: WorkItem, userId: string): any {
+  const title = cleanText(info.title, 'Трек без названия');
+  const artist = cleanText(info.artist, 'Неизвестный исполнитель');
+  const s3Key = buildCacheKey(artist, title);
+
+  const existing = db.tracks
+    .findAll()
+    .find((track) => track.userId === userId && track.s3Key === s3Key);
+  if (existing) return existing;
+
+  const track = {
+    id: `trk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    title,
+    artist,
+    filename: path.basename(s3Key),
+    s3Key,
+    userId,
+    createdAt: new Date().toISOString(),
+    source: 'stream' as const,
+    externalUrl: item.sourceUrl,
+    externalId: item.sourceUrl,
+    duration: typeof info.duration === 'number' && info.duration > 0 ? info.duration : undefined,
+    artwork: info.artwork || null,
+    album: info.album,
+  };
+  db.tracks.create(track);
+  return track;
+}
+
+async function warmStreamAudio(items: WorkItem[]): Promise<void> {
+  const queue = items.map((item) => workItemInfo(item));
+  const worker = async () => {
+    while (queue.length) {
+      const info = queue.shift()!;
+      try {
+        await cacheTrackToS3({
+          artist: info.artist,
+          title: info.title,
+          duration: info.duration,
+          coverUrl: info.artwork,
+          album: info.album,
+        });
+      } catch (err: any) {
+        console.warn(`[Import] Audio warm failed for ${info.artist} - ${info.title}:`, shortError(err));
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(3, queue.length) }, () => worker())
+  );
 }
 
 async function fetchMetadata(target: string): Promise<any> {
@@ -1073,6 +1402,44 @@ router.post('/import', authenticateToken, importLimiter, async (req: AuthRequest
           ? `Альбом «${plan.playlistTitle}» · 0 из ${plan.items.length} треков`
           : `Загружаем аудио в S3-облако...`,
       });
+
+      // Collections are saved instantly as stream tracks: metadata is enriched
+      // in parallel batches, while audio caching continues in the background.
+      if (plan.items.length > 1) {
+        const infos = await enrichPlanItems(plan.items, (done, total) => {
+          setProgress(job, {
+            current: done,
+            message: plan.playlistTitle
+              ? `Альбом «${plan.playlistTitle}» · ${done} из ${total} треков`
+              : `Обогащаем метаданные · ${done} из ${total}`,
+          });
+        });
+
+        job.tracks = infos.map((info, index) =>
+          saveStreamImportTrack(info, plan.items[index], job.userId)
+        );
+
+        if (plan.playlistTitle && job.tracks.length > 0) {
+          const playlist = {
+            id: `pl_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+            title: plan.playlistTitle,
+            userId: job.userId,
+            trackIds: job.tracks.map((t) => t.id),
+            createdAt: new Date().toISOString(),
+          };
+          db.playlists.create(playlist);
+          job.playlist = playlist;
+        }
+
+        setProgress(job, {
+          status: 'done',
+          current: job.total,
+          message: `Импортировано ${job.tracks.length} треков`,
+        });
+
+        void warmStreamAudio(plan.items);
+        return;
+      }
 
       for (let i = 0; i < plan.items.length; i++) {
         try {
