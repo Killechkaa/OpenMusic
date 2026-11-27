@@ -240,7 +240,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
             <div className="import-note">
               <ShieldCheck size={15} style={{ flexShrink: 0 }} />
               <span>
-                Плейлисты и альбомы импортируются до 30 треков за раз и сразу попадают в новый
+                Плейлисты и альбомы импортируются до 250 треков за раз и сразу попадают в новый
                 плейлист. Только личный бэкап и контент со свободной лицензией (Creative Commons)
                 либо материалы, на которые у вас есть права.
               </span>

@@ -1,4 +1,5 @@
 import type { Track } from './types';
+import { syncFavoriteRecords } from './offlineStore';
 
 // ---------------------------------------------------------------------------
 // Backend base URL + resilient API helpers
@@ -482,7 +483,6 @@ function pushUnique(list: string[], value: string, max: number): string[] {
 // ---------------------------------------------------------------------------
 
 const FAVORITES_KEY = 'openmusic_favorites_v1';
-const FAVORITES_LIMIT = 200;
 
 export function loadFavorites(): Track[] {
   try {
@@ -499,7 +499,6 @@ export function loadFavorites(): Track[] {
       if (seen.has(track.id)) continue;
       seen.add(track.id);
       out.push(track);
-      if (out.length >= FAVORITES_LIMIT) break;
     }
     return out;
   } catch {
@@ -509,10 +508,12 @@ export function loadFavorites(): Track[] {
 
 export function saveFavorites(tracks: Track[]): void {
   try {
-    localStorage.setItem(FAVORITES_KEY, JSON.stringify(tracks.slice(0, FAVORITES_LIMIT)));
+    localStorage.setItem(FAVORITES_KEY, JSON.stringify(tracks));
   } catch {
     /* storage unavailable */
   }
+  // Mirrored into IndexedDB (unlimited, survives the localStorage quota).
+  void syncFavoriteRecords(tracks).catch(() => undefined);
 }
 
 /** Toggle a track in the local "Любимое" collection and persist it. */

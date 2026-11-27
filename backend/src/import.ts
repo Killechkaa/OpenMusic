@@ -39,8 +39,8 @@ const tempDir = path.resolve(
   process.env.IMPORT_TEMP_DIR || path.join(process.cwd(), 'backend', 'temp')
 );
 const MAX_PLAYLIST_TRACKS = Math.min(
-  Math.max(Number(process.env.IMPORT_MAX_PLAYLIST_TRACKS) || 30, 1),
-  50
+  Math.max(Number(process.env.IMPORT_MAX_PLAYLIST_TRACKS) || 250, 1),
+  250
 );
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -96,7 +96,7 @@ interface ImportJob {
 }
 
 const jobs = new Map<string, ImportJob>();
-const JOB_TTL_MS = 30 * 60 * 1000;
+const JOB_TTL_MS = 40 * 60 * 1000;
 
 class InvalidTargetError extends Error {
   status = 400;
