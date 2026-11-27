@@ -31,6 +31,43 @@ const UNWANTED_VARIANTS = ['remix', 'live', 'cover'];
 const MAX_STDOUT_BYTES = 16 * 1024 * 1024;
 const MAX_STDERR_BYTES = 64 * 1024;
 
+const RESOLVED_URL_TTL = 30 * 60 * 1000;
+const RESOLVED_URL_MAX_ENTRIES = 500;
+const SC_CLIENT_ID_TTL = 24 * 60 * 60 * 1000;
+const SC_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) OpenMusic/1.0';
+
+/**
+ * Direct audio URLs (YouTube/SoundCloud CDN) live long enough for a whole
+ * listening session. Remembering them removes the yt-dlp round-trip on
+ * replays, seeks and the next queue item, which is where the cold start
+ * latency was coming from.
+ */
+const resolvedUrlCache = new Map<string, { url: string; expiresAt: number }>();
+
+function getResolvedUrl(cacheKey: string): string | null {
+  const hit = resolvedUrlCache.get(cacheKey);
+  if (!hit) return null;
+  if (hit.expiresAt <= Date.now()) {
+    resolvedUrlCache.delete(cacheKey);
+    return null;
+  }
+  return hit.url;
+}
+
+function setResolvedUrl(cacheKey: string, url: string): void {
+  resolvedUrlCache.set(cacheKey, { url, expiresAt: Date.now() + RESOLVED_URL_TTL });
+  if (resolvedUrlCache.size <= RESOLVED_URL_MAX_ENTRIES) return;
+  const now = Date.now();
+  for (const [key, entry] of resolvedUrlCache) {
+    if (entry.expiresAt <= now) resolvedUrlCache.delete(key);
+  }
+  while (resolvedUrlCache.size > RESOLVED_URL_MAX_ENTRIES) {
+    const oldest = resolvedUrlCache.keys().next().value;
+    if (oldest === undefined) break;
+    resolvedUrlCache.delete(oldest);
+  }
+}
+
 export interface StreamTrackMeta {
   artist: string;
   title: string;
@@ -206,52 +243,173 @@ function extractDirectUrl(stdout: string): string | null {
 }
 
 /**
- * One fast yt-dlp call: search + direct audio url in the same process.
- * YouTube is the primary source, SoundCloud is the instant fallback.
+ * One fast resolution: a native SoundCloud API call (no child process) races
+ * the lightweight yt-dlp searches. First valid URL wins, so a Russian network
+ * without a proxy no longer waits for a YouTube timeout before trying
+ * SoundCloud.
  */
+async function fetchTextFast(url: string, timeoutMs: number): Promise<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': SC_UA,
+        Accept: 'application/json, text/html, */*',
+      },
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return await response.text();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+let scClientIdCache: { id: string; expiresAt: number } | null = null;
+
+function extractClientId(text: string): string | null {
+  const match = text.match(/client_id\s*[:=]\s*["']([a-zA-Z0-9]{32})["']/);
+  return match ? match[1] : null;
+}
+
+/** Public SoundCloud client_id, scraped once and cached for 24 hours. */
+async function getSoundCloudClientId(): Promise<string> {
+  if (scClientIdCache && scClientIdCache.expiresAt > Date.now()) {
+    return scClientIdCache.id;
+  }
+
+  const html = await fetchTextFast('https://soundcloud.com/', 4_000);
+  let clientId = extractClientId(html);
+
+  if (!clientId) {
+    const scripts = Array.from(
+      html.matchAll(/src="(https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js)"/g)
+    ).map((match) => match[1]);
+    for (const script of scripts.slice(0, 6)) {
+      try {
+        const js = await fetchTextFast(script, 4_000);
+        clientId = extractClientId(js);
+        if (clientId) break;
+      } catch {
+        /* try the next bundle */
+      }
+    }
+  }
+
+  if (!clientId) throw new Error('SoundCloud client_id not found');
+  scClientIdCache = { id: clientId, expiresAt: Date.now() + SC_CLIENT_ID_TTL };
+  return clientId;
+}
+
+interface SoundCloudTranscoding {
+  url?: string;
+  format?: { protocol?: string; mime_type?: string };
+}
+
+interface SoundCloudTrack {
+  id?: number;
+  title?: string;
+  duration?: number;
+  media?: { transcodings?: SoundCloudTranscoding[] };
+}
+
+function pickSoundCloudTrack(
+  tracks: SoundCloudTrack[],
+  duration: number | undefined
+): SoundCloudTrack | null {
+  const usable = tracks.filter(
+    (track) =>
+      typeof track.duration === 'number' &&
+      track.duration >= 45_000 &&
+      track.duration <= 600_000
+  );
+  if (!usable.length) return null;
+  if (!duration || duration <= 0) return usable[0];
+
+  return usable
+    .map((track) => ({ track, delta: Math.abs((track.duration as number) / 1000 - duration) }))
+    .sort((a, b) => a.delta - b.delta)[0].track;
+}
+
+/** Resolve a direct SoundCloud stream in ~200-800 ms via the public API. */
+async function resolveSoundCloudNative(meta: StreamTrackMeta): Promise<string> {
+  const clientId = await getSoundCloudClientId();
+  const query = `${meta.artist} - ${meta.title}`;
+  const searchUrl =
+    'https://api-v2.soundcloud.com/search/tracks' +
+    `?q=${encodeURIComponent(query)}&client_id=${clientId}&limit=5`;
+  const searchData = JSON.parse(await fetchTextFast(searchUrl, 3_500)) as {
+    collection?: SoundCloudTrack[];
+  };
+  const tracks = Array.isArray(searchData.collection) ? searchData.collection : [];
+  const chosen = pickSoundCloudTrack(tracks, meta.duration);
+  if (!chosen) throw new Error('SoundCloud native: no matching track');
+
+  const transcodings = chosen.media?.transcodings ?? [];
+  const transcoding =
+    transcodings.find((item) => item.format?.protocol === 'progressive') ||
+    transcodings.find((item) => /mpeg|mp4|aac/i.test(item.format?.mime_type ?? '')) ||
+    transcodings[0];
+  if (!transcoding?.url) throw new Error('SoundCloud native: no transcoding');
+
+  const streamData = JSON.parse(
+    await fetchTextFast(`${transcoding.url}?client_id=${clientId}`, 3_500)
+  ) as { url?: string };
+  if (!streamData?.url) throw new Error('SoundCloud native: no stream url');
+  return streamData.url;
+}
+
+function ytDlpSearchArgs(proxy: string | null): string[] {
+  return [
+    '--no-playlist',
+    '--no-warnings',
+    '--ignore-config',
+    '--no-cache-dir',
+    '--no-check-certificates',
+    '--geo-bypass',
+    '--socket-timeout', '8',
+    '--match-filter', 'duration > 45 & duration < 600',
+    '--extractor-args', 'youtube:player_client=android,web',
+    ...proxyArgs(proxy),
+    '-f', 'bestaudio[ext=m4a]/bestaudio',
+    '-g',
+  ];
+}
+
 async function resolveFastAudioUrl(
   meta: StreamTrackMeta,
   channel: NetworkChannel
 ): Promise<string> {
-  const attempts: Array<{ target: string; label: string }> = [
-    { target: `ytsearch1:${searchQuery(meta)} Official Audio`, label: 'YouTube' },
-    { target: `scsearch1:${searchQuery(meta)}`, label: 'SoundCloud' },
-  ];
+  const proxy = channel.proxy;
+  const query = searchQuery(meta);
 
-  let lastError: unknown = null;
-  for (const attempt of attempts) {
-    try {
-      const stdout = await runYtDlp(
-        [
-          '--no-playlist',
-          '--no-warnings',
-          '--socket-timeout', '8',
-          '--match-filter', 'duration > 45 & duration < 600',
-          '--extractor-args', 'youtube:player_client=android,web',
-          ...proxyArgs(channel.proxy),
-          '-f', 'bestaudio[ext=m4a]/bestaudio',
-          '-g',
-          attempt.target,
-        ],
-        8_000
-      );
+  const runSearch = (target: string, timeoutMs: number): Promise<string> =>
+    runYtDlp([...ytDlpSearchArgs(proxy), target], timeoutMs).then((stdout) => {
       const url = extractDirectUrl(stdout);
-      if (url) return url;
-      lastError = new Error(`yt-dlp returned no url (${attempt.label})`);
-    } catch (err) {
-      lastError = err;
-      console.warn(
-        `[stream] ${attempt.label} miss for ${searchQuery(meta)}:`,
-        (err as Error)?.message ?? err
-      );
-    }
-  }
+      if (!url) throw new Error(`yt-dlp returned no url (${target})`);
+      return url;
+    });
 
-  throw new StreamNotFoundError(
-    `No playable source for ${meta.artist} - ${meta.title}: ${
-      (lastError as Error)?.message ?? 'unknown error'
-    }`
-  );
+  const candidates: Array<Promise<string>> = [
+    resolveSoundCloudNative(meta),
+    runSearch(`scsearch1:${query}`, proxy ? 8_000 : 4_000),
+  ];
+  // With a proxy YouTube is worth launching immediately. Without one it gets a
+  // short leash so it can still win when SoundCloud is slow, but never blocks.
+  candidates.push(runSearch(`ytsearch1:${query} Official Audio`, proxy ? 8_000 : 3_500));
+
+  try {
+    return await Promise.any(candidates);
+  } catch (err) {
+    const reason =
+      err instanceof AggregateError && err.errors.length
+        ? err.errors.map((item) => (item as Error)?.message).filter(Boolean).join('; ')
+        : (err as Error)?.message;
+    throw new StreamNotFoundError(
+      `No playable source for ${meta.artist} - ${meta.title}: ${reason || 'unknown error'}`
+    );
+  }
 }
 
 function createProxyAgent(proxyUrl: string, target: URL): http.Agent {
@@ -386,6 +544,10 @@ export async function resolveDirectAudioUrl(
     '-g',
     '--no-playlist',
     '--no-warnings',
+    '--ignore-config',
+    '--no-cache-dir',
+    '--no-check-certificates',
+    '--geo-bypass',
     videoUrl,
   ]);
 
@@ -628,6 +790,10 @@ async function performDownload(
           '--no-playlist',
           '--no-warnings',
           '--no-progress',
+          '--ignore-config',
+          '--no-cache-dir',
+          '--no-check-certificates',
+          '--geo-bypass',
           '--socket-timeout', '10',
           '--match-filter', 'duration > 45 & duration < 600',
           '--extractor-args', 'youtube:player_client=android,web',
@@ -724,7 +890,26 @@ export async function playStreamTrack(
   }
 
   const channel = await getNetworkChannel();
+  const cacheKey = buildCacheKey(meta.artist, meta.title);
+  const remembered = getResolvedUrl(cacheKey);
+
+  if (remembered) {
+    try {
+      await proxyRemoteAudio(res, remembered, rangeHeader, channel.proxy);
+      return 'upstream';
+    } catch (err) {
+      // The CDN link can expire before our 30 minutes are up — drop it and
+      // resolve a fresh one instead of failing the play request.
+      resolvedUrlCache.delete(cacheKey);
+      console.warn(
+        `[stream] remembered url failed for ${searchQuery(meta)}, resolving again:`,
+        (err as Error)?.message ?? err
+      );
+    }
+  }
+
   const directUrl = await resolveFastAudioUrl(meta, channel);
+  setResolvedUrl(cacheKey, directUrl);
 
   void cacheTrackToS3(meta).catch((err) => {
     console.error('[stream] background cache failed:', err);

@@ -525,3 +525,218 @@ export function catalogSections(limit = 50): Promise<CatalogSection[]> {
     return sections;
   });
 }
+
+/* ------------------------------------------------------------------ *
+ * "My Wave": personalized selection from seed artists/genres
+ * ------------------------------------------------------------------ */
+
+export interface WaveRequest {
+  seedArtists?: unknown;
+  seedGenres?: unknown;
+  excludeIds?: unknown;
+  dislikedArtists?: unknown;
+  limit?: unknown;
+}
+
+const WAVE_MIN_DURATION = 75;
+const WAVE_MAX_DURATION = 480;
+
+/** Artificial/AI and low-quality uploads that must never reach the wave. */
+const WAVE_STOPWORDS = [
+  'suno',
+  'udio',
+  'ai generated',
+  'ai cover',
+  'sped up',
+  'slowed',
+  'reverb',
+  'nightcore',
+  '8d audio',
+  'type beat',
+  'white noise',
+  'rain sound',
+  'sleep music',
+  'instrumental loop',
+];
+
+function waveList(value: unknown, max: number): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of value) {
+    const text = cleanText(item, '', 80);
+    const key = text.toLowerCase();
+    if (!text || seen.has(key)) continue;
+    seen.add(key);
+    result.push(text);
+    if (result.length >= max) break;
+  }
+  return result;
+}
+
+function isWaveSlop(track: StreamTrack): boolean {
+  const haystack = `${track.title} ${track.artist}`.toLowerCase();
+  return WAVE_STOPWORDS.some((word) => haystack.includes(word));
+}
+
+function hasAcceptableDuration(track: StreamTrack): boolean {
+  const seconds = track.duration || Math.round((track.durationMs || 0) / 1000);
+  // Unknown durations (RSS charts) are kept; known ones must fit the window.
+  if (!seconds || seconds <= 0) return true;
+  return seconds >= WAVE_MIN_DURATION && seconds <= WAVE_MAX_DURATION;
+}
+
+function hasRealAlbum(track: StreamTrack): boolean {
+  const album = cleanText(track.album, '', 160);
+  if (!album) return false;
+  return normalize(album) !== normalize(track.title);
+}
+
+async function deezerArtistSearch(name: string): Promise<any[]> {
+  return cached(`wave:artist:${normalize(name)}`, async () => {
+    const data = await fetchJson(
+      `${DEEZER}/search/artist?q=${encodeURIComponent(name)}&limit=3`,
+    );
+    return Array.isArray(data?.data) ? data.data : [];
+  });
+}
+
+async function deezerRelatedArtists(id: number | string): Promise<any[]> {
+  return cached(`wave:related:${id}`, async () => {
+    const data = await fetchJson(`${DEEZER}/artist/${id}/related`);
+    return Array.isArray(data?.data) ? data.data : [];
+  });
+}
+
+async function deezerArtistTop(id: number | string, limit: number): Promise<StreamTrack[]> {
+  const n = clampInt(limit, 1, 25, 10);
+  return cached(`wave:top:${id}:${n}`, async () => {
+    const data = await fetchJson(`${DEEZER}/artist/${id}/top?limit=${n}`);
+    const list: any[] = Array.isArray(data?.data) ? data.data : [];
+    return list.map(fromDeezer).filter((item): item is StreamTrack => !!item);
+  });
+}
+
+/** One artist -> Deezer related artists -> their best tracks. */
+async function waveArtistTracks(name: string): Promise<StreamTrack[]> {
+  try {
+    const found = await deezerArtistSearch(name);
+    const primary = found[0];
+    if (primary?.id) {
+      const related = await deezerRelatedArtists(primary.id).catch(() => []);
+      const artists = [primary, ...related.slice(0, 5)];
+      const settled = await Promise.allSettled(
+        artists.map((artist) => deezerArtistTop(artist.id, 10)),
+      );
+      const tracks: StreamTrack[] = [];
+      for (const batch of settled) {
+        if (batch.status === 'fulfilled') tracks.push(...batch.value);
+      }
+      if (tracks.length) return tracks;
+    }
+  } catch {
+    /* iTunes search below */
+  }
+
+  const fallback = await searchTracks(name, 15).catch(() => []);
+  const key = normalize(name);
+  return fallback.filter((track) => normalize(track.artist).includes(key));
+}
+
+/** Album artists first, then anonymous singles, preserving relative order. */
+function prioritizeAlbums(pool: StreamTrack[]): StreamTrack[] {
+  return [...pool].sort(
+    (a, b) => Number(hasRealAlbum(b)) - Number(hasRealAlbum(a)),
+  );
+}
+
+/** Same artist at most once per 5 tracks (never inside a 4-track window). */
+function interleaveByArtist(pool: StreamTrack[], limit: number): StreamTrack[] {
+  const remaining = [...pool];
+  const result: StreamTrack[] = [];
+  const recent: string[] = [];
+
+  while (result.length < limit && remaining.length) {
+    let index = remaining.findIndex(
+      (track) => !recent.slice(-4).includes(normalize(track.artist)),
+    );
+    if (index === -1) index = 0;
+    const [track] = remaining.splice(index, 1);
+    result.push(track);
+    recent.push(normalize(track.artist));
+  }
+  return result;
+}
+
+function buildWave(
+  batches: StreamTrack[][],
+  options: {
+    limit: number;
+    excludeIds: Set<string>;
+    dislikedArtists: Set<string>;
+  },
+): StreamTrack[] {
+  const pool: StreamTrack[] = [];
+  const seen = new Set<string>();
+
+  for (const batch of batches) {
+    for (const track of batch) {
+      if (!track?.id || !track.title || !track.artist) continue;
+      if (options.excludeIds.has(track.id)) continue;
+      if (options.dislikedArtists.has(normalize(track.artist))) continue;
+      if (isWaveSlop(track) || !hasAcceptableDuration(track)) continue;
+      const key = normalize(`${track.artist} ${track.title}`);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      pool.push(track);
+    }
+  }
+
+  return interleaveByArtist(prioritizeAlbums(pool), options.limit);
+}
+
+export function waveTracks(request: WaveRequest): Promise<StreamTrack[]> {
+  const seedArtists = waveList(request.seedArtists, 15);
+  const seedGenres = waveList(request.seedGenres, 15);
+  const excludeIds = new Set(waveList(request.excludeIds, 300));
+  const dislikedArtists = new Set(
+    waveList(request.dislikedArtists, 100).map((name) => normalize(name)),
+  );
+  const limit = clampInt(request.limit, 1, 100, 30);
+
+  if (!seedArtists.length && !seedGenres.length) return Promise.resolve([]);
+
+  const cacheKey = [
+    'wave',
+    normalize([...seedArtists].sort().join('|')),
+    normalize([...seedGenres].sort().join('|')),
+    limit,
+  ].join(':');
+
+  return cached(cacheKey, async () => {
+    const batches: StreamTrack[][] = [];
+
+    const artistSettled = await Promise.allSettled(
+      seedArtists.slice(0, 6).map((name) => waveArtistTracks(name)),
+    );
+    for (const batch of artistSettled) {
+      if (batch.status === 'fulfilled' && batch.value.length) batches.push(batch.value);
+    }
+
+    const genreSettled = await Promise.allSettled(
+      seedGenres.slice(0, 4).map((genre) => genreTracks(genre, 30).catch(() => [])),
+    );
+    for (const batch of genreSettled) {
+      if (batch.status === 'fulfilled' && batch.value.length) batches.push(batch.value);
+    }
+
+    let wave = buildWave(batches, { limit, excludeIds, dislikedArtists });
+    if (wave.length < Math.min(limit, 5)) {
+      // Sparse taste profile or upstream outage: top up from the charts but
+      // keep every anti-slop / dislike rule in place.
+      const fallback = await trendingTracks(limit).catch(() => []);
+      wave = buildWave([...batches, fallback], { limit, excludeIds, dislikedArtists });
+    }
+    return wave;
+  });
+}
