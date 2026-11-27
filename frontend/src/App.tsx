@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Cloud, Compass, Download, Heart, Home, Library, ListMusic, Loader2, LogIn, LogOut,
+  Archive, CheckCircle2, Cloud, Compass, Download, Heart, Home, Library, ListMusic, Loader2, LogIn, LogOut,
   MoreHorizontal, Music, Pause, Play, Plus, Search, Settings, SkipBack, SkipForward,
   Trash2, Upload as UploadIcon, Volume2, VolumeX, Waves, X, SlidersHorizontal, ChevronUp,
 } from 'lucide-react';
@@ -30,6 +30,12 @@ import {
 import {
   applyThemeToDocument, resolveTheme, safeHex,
 } from './themes';
+import {
+  archiveStaleOfflineTracks, downloadAllFavoritesOffline, downloadTrackForOffline,
+  getAutoOffline, getOfflineMetaMap, getOfflineStats, resolveOfflinePlaybackUrl,
+  setAutoOffline, syncFavoriteRecords,
+  type FavoriteRecord, type OfflineBatchProgress, type OfflineStats,
+} from './offlineStore';
 
 const DEFAULT_SETTINGS: AppSettings = {
   accentColor: '#FFCC00',
@@ -138,9 +144,14 @@ export function App() {
   const [eqSettings, setEqSettings] = useState<EqSettings>(() => loadEqSettings());
   const [favorites, setFavorites] = useState<Track[]>(() => loadFavorites());
   const likes = useMemo(() => favorites.map(t => t.id), [favorites]);
+  const [offlineMeta, setOfflineMeta] = useState<Map<string, FavoriteRecord>>(() => new Map());
+  const [offlineStats, setOfflineStats] = useState<OfflineStats>({ hot: 0, archived: 0, bytes: 0 });
+  const [offlineProgress, setOfflineProgress] = useState<OfflineBatchProgress | null>(null);
+  const [autoOffline, setAutoOfflineState] = useState<boolean>(() => getAutoOffline());
   const [dislikes, setDislikes] = useState<string[]>(() => loadStringArray('openmusic_dislikes'));
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const offlineUrlRef = useRef<string | null>(null);
   const durationSavedRef = useRef<Set<string>>(new Set());
   const queueRef = useRef<Track[]>([]);
   const playRequestIdRef = useRef(0);
@@ -163,6 +174,53 @@ export function App() {
     if (statusTimerRef.current) window.clearTimeout(statusTimerRef.current);
     statusTimerRef.current = window.setTimeout(() => setCatalogStatus(''), timeout);
   };
+
+  // ---- Offline (IndexedDB) metadata ----
+  const refreshOfflineMeta = async () => {
+    try {
+      const [meta, stats] = await Promise.all([getOfflineMetaMap(), getOfflineStats()]);
+      setOfflineMeta(meta);
+      setOfflineStats(stats);
+    } catch (err) {
+      console.warn('Offline meta refresh failed:', err);
+    }
+  };
+
+  const toggleAutoOffline = (enabled: boolean) => {
+    setAutoOfflineState(enabled);
+    setAutoOffline(enabled);
+    flash(enabled ? 'Новые лайки будут скачиваться офлайн' : 'Автоскачивание офлайн выключено', 2400);
+  };
+
+  const downloadOneOffline = async (track: Track) => {
+    try {
+      await downloadTrackForOffline(track, streamUrlFor(track));
+      await refreshOfflineMeta();
+      flash(`«${track.title}» доступен офлайн`, 2400);
+    } catch (err) {
+      console.warn('Offline download failed:', err);
+      flash('Не удалось скачать трек офлайн', 3200);
+    }
+  };
+
+  // Keep favorite records in sync, then refresh the offline counters.
+  useEffect(() => {
+    void syncFavoriteRecords(favorites)
+      .then(() => refreshOfflineMeta())
+      .catch((err) => console.warn('Offline sync failed:', err));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [favorites]);
+
+  // Cold-start maintenance: demote stale hot copies into the compressed archive.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void archiveStaleOfflineTracks()
+        .then(() => refreshOfflineMeta())
+        .catch((err) => console.warn('Offline archive failed:', err));
+    }, 5000);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // One-time migration of the legacy id-only likes list into real favorite tracks.
   useEffect(() => {
@@ -448,7 +506,7 @@ export function App() {
   };
 
   // ---- Play a track that already lives in S3 ----
-  const playResolvedTrack = (track: Track, queue?: Track[], requestId?: number) => {
+  const playResolvedTrack = async (track: Track, queue?: Track[], requestId?: number) => {
     if (requestId !== undefined && requestId !== playRequestIdRef.current) return;
     const audio = audioRef.current;
     if (queue) queueRef.current = queue;
@@ -463,8 +521,27 @@ export function App() {
     // cheap (localStorage) and is re-applied every time the song starts.
     const personalEq = loadTrackEqFor(track);
     audioEngine.apply(personalEq || eqRef.current);
+
+    // An offline copy (hot blob or unpacked archive) always wins over network.
+    const offlineUrl = await resolveOfflinePlaybackUrl(track).catch(() => null);
+    if (requestId !== undefined && requestId !== playRequestIdRef.current) return;
+    let src = streamUrlFor(track);
+    if (offlineUrl) {
+      if (offlineUrl.startsWith('blob:') && offlineUrl !== offlineUrlRef.current) {
+        if (offlineUrlRef.current) URL.revokeObjectURL(offlineUrlRef.current);
+        offlineUrlRef.current = offlineUrl;
+      }
+      src = offlineUrl;
+      if (offlineMeta.get(track.id)?.offlineStatus === 'archived') {
+        flash('Распаковка из офлайн-архива...', 2600);
+      }
+    } else if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setIsPlaying(false);
+      flash('Нет сети. Трек не скачан в офлайн', 4000);
+      return;
+    }
     audio.crossOrigin = 'anonymous';
-    audio.src = streamUrlFor(track);
+    audio.src = src;
     audio.load();
     audio.play().catch((err) => {
       if (requestId !== undefined && requestId !== playRequestIdRef.current) return;
@@ -519,7 +596,7 @@ export function App() {
     prefetchLyrics(track);
 
     queueRef.current = queue || queueRef.current;
-    playResolvedTrack(track, queue, requestId);
+    void playResolvedTrack(track, queue, requestId);
   };
 
   const togglePlay = () => {
@@ -733,6 +810,12 @@ export function App() {
       removeTasteSeed(track, next);
     } else {
       addTasteSeed(track);
+      if (autoOffline) {
+        // Background download: the UI updates once the blob lands in IndexedDB.
+        void downloadTrackForOffline(track, streamUrlFor(track))
+          .then(() => refreshOfflineMeta())
+          .catch((err) => console.warn('Auto offline download failed:', err));
+      }
     }
     flash(liked ? 'Убрано из любимых' : `«${track.title}» в любимых`, 2200);
   };
@@ -997,6 +1080,7 @@ export function App() {
     const isCatalog = track.source === 'catalog';
     const isSaving = savingIds.includes(track.id);
     const isFavorite = likes.includes(track.id);
+    const offlineStatus = offlineMeta.get(track.id)?.offlineStatus || 'none';
 
     return (
       <div
@@ -1054,6 +1138,27 @@ export function App() {
                 <Plus size={16} />
               </button>
             </>
+          )}
+          {offlineStatus === 'hot' ? (
+            <span className="offline-badge is-hot" title="Скачано для офлайна">
+              <CheckCircle2 size={15} />
+            </span>
+          ) : offlineStatus === 'archived' ? (
+            <span className="offline-badge is-archived" title="В офлайн-архиве">
+              <Archive size={15} />
+            </span>
+          ) : offlineStatus === 'downloading' ? (
+            <span className="offline-badge is-downloading" title="Скачивается офлайн">
+              <Loader2 size={15} className="spin" />
+            </span>
+          ) : (
+            <button
+              onClick={(e) => { e.stopPropagation(); void downloadOneOffline(track); }}
+              className="track-action offline-download"
+              title="Скачать для офлайна"
+            >
+              <Download size={15} />
+            </button>
           )}
           <button
             onClick={(e) => { e.stopPropagation(); toggleTrackLike(track); }}
