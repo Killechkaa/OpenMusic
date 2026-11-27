@@ -1570,6 +1570,75 @@ export function App() {
                   </button>
                 </div>
 
+                <div className="offline-panel">
+                  <div className="offline-panel-head">
+                    <div className="offline-panel-title-wrap">
+                      <span className="eyebrow">Офлайн</span>
+                      <p className="offline-panel-title">Слушайте любимое без сети</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-glass offline-download"
+                      disabled={!favorites.length || (!!offlineProgress && offlineProgress.done < offlineProgress.total)}
+                      onClick={() => {
+                        void (async () => {
+                          try {
+                            const result = await downloadAllFavoritesOffline(favorites, streamUrlFor, setOfflineProgress);
+                            await refreshOfflineMeta();
+                            flash(
+                              result.failed
+                                ? `Офлайн: ${result.done - result.failed} из ${result.total}, ошибок: ${result.failed}`
+                                : `Скачано офлайн: ${result.total} треков`,
+                              3200,
+                            );
+                          } catch (err) {
+                            console.warn('Offline batch download failed:', err);
+                            flash('Не удалось скачать любимое офлайн', 3200);
+                          }
+                        })();
+                      }}
+                    >
+                      <Download size={16} />
+                      <span>Скачать всё офлайн</span>
+                    </button>
+                  </div>
+
+                  <div className="offline-panel-meta">
+                    <span className="offline-badge is-hot">{offlineStats.hot} в кэше</span>
+                    <span className="offline-badge is-archived">{offlineStats.archived} в архиве</span>
+                    <span className="offline-storage">
+                      Офлайн: {offlineStats.hot + offlineStats.archived} треков · {(offlineStats.bytes / 1048576).toFixed(1)} МБ
+                    </span>
+                  </div>
+
+                  {offlineProgress && (
+                    <div className="offline-progress">
+                      <div className="offline-progress-bar">
+                        <span
+                          style={{
+                            width: `${offlineProgress.total > 0
+                              ? Math.min(100, Math.round((offlineProgress.done / offlineProgress.total) * 100))
+                              : 0}%`,
+                          }}
+                        />
+                      </div>
+                      <span className="offline-progress-text">
+                        {offlineProgress.done} / {offlineProgress.total}
+                        {offlineProgress.failed > 0 ? ` · ошибок: ${offlineProgress.failed}` : ''}
+                      </span>
+                    </div>
+                  )}
+
+                  <label className="offline-toggle">
+                    <input
+                      type="checkbox"
+                      checked={autoOffline}
+                      onChange={(e) => toggleAutoOffline(e.target.checked)}
+                    />
+                    <span>Автоскачивать новые лайки</span>
+                  </label>
+                </div>
+
                 <div className="track-list">
                   {favorites.length === 0 ? (
                     <div className="empty">
