@@ -7,6 +7,7 @@ import {
   genreTracks,
   searchTracks,
   trendingTracks,
+  waveTracks,
   type StreamTrack,
 } from './metadataService.js';
 
@@ -122,6 +123,28 @@ router.get('/sections', async (req, res) => {
   } catch (err: any) {
     console.error('[Catalog] sections failed:', err?.message || err);
     return res.status(502).json({ error: 'Не удалось загрузить подборки каталога' });
+  }
+});
+
+router.post('/wave', async (req, res) => {
+  const body = req.body || {};
+  const limit = clampInt(body.limit, 1, 100, 30);
+  try {
+    const tracks = await waveTracks({
+      seedArtists: body.seedArtists,
+      seedGenres: body.seedGenres,
+      excludeIds: body.excludeIds,
+      dislikedArtists: body.dislikedArtists,
+      limit,
+    });
+    return res.json({
+      tracks: tracks.map(toCard),
+      total: tracks.length,
+      source: sourceOf(tracks),
+    });
+  } catch (err: any) {
+    console.error('[Catalog] wave failed:', err?.message || err);
+    return res.status(502).json({ error: 'Не удалось собрать волну' });
   }
 });
 

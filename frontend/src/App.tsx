@@ -22,7 +22,9 @@ import { prefetchLyrics } from './lyrics';
 import {
   apiFetch, cacheGetValue, cacheSet, getStreamPlayUrl, isNativeApp, isStreamTrack,
   loadCatalog, localStreamUrl, prefetchStreamTrack, saveStreamTrack,
-  searchCatalogCached, setApiBase, shuffle, trackArtworkUrl, type CatalogSource,
+  searchCatalogCached, setApiBase, shuffle, trackArtworkUrl,
+  addTasteSeed, fetchWave, loadTasteProfile, recordTasteSkip,
+  type CatalogSource,
 } from './api';
 import {
   applyThemeToDocument, resolveTheme, safeHex,
@@ -148,6 +150,10 @@ export function App() {
   const eqRef = useRef<EqSettings>(eqSettings);
   const statusTimerRef = useRef<number | null>(null);
   const footerTouchRef = useRef<{ y: number; time: number } | null>(null);
+  const isWaveModeRef = useRef(false);
+  const waveLoadingRef = useRef(false);
+  const waveExtendGuardRef = useRef(0);
+  const tasteSeedSavedRef = useRef<Set<string>>(new Set());
 
   const flash = (text: string, timeout = 4200) => {
     setCatalogStatus(text);
@@ -466,10 +472,11 @@ export function App() {
     }
   };
 
-  const playTrack = (track: Track, queue?: Track[]) => {
+  const playTrack = (track: Track, queue?: Track[], keepWave = false) => {
     // First line of every switch: physically stop the old stream before any
     // network work can race with the new track.
     resetAudioElement();
+    if (!keepWave) isWaveModeRef.current = false;
 
     if (audioErrorTimerRef.current !== null) {
       window.clearTimeout(audioErrorTimerRef.current);
@@ -506,6 +513,42 @@ export function App() {
     }
   };
 
+  // Wave mode keeps playing: once only a few tracks are left in the queue,
+  // quietly fetch the next portion. The refs guard against parallel requests
+  // and against retry storms when the backend returns nothing.
+  const maybeExtendWave = async () => {
+    if (!isWaveModeRef.current || waveLoadingRef.current || !currentTrack) return;
+    const list = queueRef.current;
+    const currentIndex = list.findIndex(t => t.id === currentTrack.id);
+    if (currentIndex === -1) return;
+    const remaining = list.length - 1 - currentIndex;
+    if (remaining > 4) return;
+    if (Date.now() - waveExtendGuardRef.current < 15000) return;
+    waveExtendGuardRef.current = Date.now();
+    waveLoadingRef.current = true;
+    try {
+      const profile = loadTasteProfile();
+      const seedArtists = profile.seedArtists.length
+        ? profile.seedArtists
+        : (currentTrack.artist ? [currentTrack.artist] : []);
+      const seedGenres = profile.seedGenres.length
+        ? profile.seedGenres
+        : (currentTrack.genre ? [currentTrack.genre] : []);
+      const excludeIds = Array.from(new Set([
+        ...profile.excludeIds,
+        ...list.map(t => t.id),
+      ])).slice(-100);
+      const tracks = await fetchWave({ ...profile, seedArtists, seedGenres, excludeIds }, 30);
+      const queued = new Set(queueRef.current.map(t => t.id));
+      const additions = tracks.filter(t => !queued.has(t.id) && !dislikes.includes(t.id));
+      if (additions.length) queueRef.current = [...queueRef.current, ...additions];
+    } catch (err) {
+      console.warn('Wave extension failed:', err);
+    } finally {
+      waveLoadingRef.current = false;
+    }
+  };
+
   // Throttle progress updates to ~6.7 Hz: `timeupdate` fires far more often
   // than the UI can meaningfully show and re-renders the whole page each time.
   const lastTimeUpdateRef = useRef(0);
@@ -517,6 +560,15 @@ export function App() {
     lastTimeUpdateRef.current = now;
     const time = audio.currentTime;
     setCurrentTime(time);
+
+    const total = duration > 0 ? duration : audio.duration;
+    if (currentTrack && total > 0 && time / total >= 0.7
+      && !tasteSeedSavedRef.current.has(currentTrack.id)) {
+      tasteSeedSavedRef.current.add(currentTrack.id);
+      addTasteSeed(currentTrack);
+    }
+
+    void maybeExtendWave();
   };
 
   const handleAudioError = () => {
@@ -621,13 +673,20 @@ export function App() {
 
   const nextTrack = () => {
     if (!currentTrack) return;
+    const audio = audioRef.current;
+    const position = audio ? audio.currentTime : currentTime;
+    const total = audio && Number.isFinite(audio.duration) && audio.duration > 0
+      ? audio.duration
+      : duration;
+    const finished = !!audio?.ended || (total > 0 && position >= total - 0.5);
+    if (position < 15 && !finished) recordTasteSkip(currentTrack);
     const list = queueRef.current.length ? queueRef.current : getQueue();
     if (!list.length) return;
     const currentIndex = list.findIndex(t => t.id === currentTrack.id);
     const next = currentIndex !== -1 && currentIndex < list.length - 1
       ? list[currentIndex + 1]
       : list[0];
-    playTrack(next, list);
+    playTrack(next, list, true);
   };
 
   const prevTrack = () => {
@@ -636,7 +695,7 @@ export function App() {
     if (!list.length) return;
     const currentIndex = list.findIndex(t => t.id === currentTrack.id);
     const prev = currentIndex > 0 ? list[currentIndex - 1] : list[list.length - 1];
-    playTrack(prev, list);
+    playTrack(prev, list, true);
   };
 
   const toggleTrackLike = (track: Track) => {
@@ -693,9 +752,26 @@ export function App() {
   const startWave = async (moodId?: string, genre?: string) => {
     const selected = moodId || mood;
     if (selected) setMood(selected);
+    if (genre) setActiveGenre(genre);
+    const moodLabel = MOODS.find(item => item.id === selected)?.label || genre || 'Моя волна';
+
+    // Personal taste first: the backend builds a wave from saved artists/genres.
+    try {
+      const tracks = await fetchWave(loadTasteProfile());
+      const fresh = tracks.filter((track) => !dislikes.includes(track.id));
+      if (fresh.length) {
+        isWaveModeRef.current = true;
+        playTrack(fresh[0], fresh, true);
+        flash(`Волна запущена · ${moodLabel}`, 3200);
+        return;
+      }
+    } catch (err) {
+      console.warn('Taste wave failed, falling back to catalog:', err);
+    }
+
+    // Fallback: the legacy catalog pool (e.g. first launch without seeds).
     let pool = catalog;
     if (genre) {
-      setActiveGenre(genre);
       pool = await fetchCatalog(genre, 50);
     } else if (!pool.length) {
       pool = await fetchCatalog('', 50);
@@ -703,11 +779,13 @@ export function App() {
     const filtered = pool.filter((track) => !dislikes.includes(track.id));
     const queue = shuffle(filtered.length ? filtered : pool);
     if (!queue.length) {
+      isWaveModeRef.current = false;
       flash('Не удалось собрать волну — проверьте подключение или адрес сервера', 5000);
       return;
     }
-    playTrack(queue[0], queue);
-    const moodLabel = MOODS.find(item => item.id === selected)?.label || genre || 'Моя волна';
+    addTasteSeed(queue[0]);
+    isWaveModeRef.current = true;
+    playTrack(queue[0], queue, true);
     flash(`Волна запущена · ${moodLabel}`, 3200);
   };
 
@@ -739,8 +817,12 @@ export function App() {
       return null;
     }
     const key = track.id;
-    if (savedCatalogIds[key]) return savedCatalogIds[key];
+    if (savedCatalogIds[key]) {
+      addTasteSeed(track);
+      return savedCatalogIds[key];
+    }
     if (String(track.s3Key || '').startsWith('tracks/')) {
+      addTasteSeed(track);
       setSavedCatalogIds(prev => ({ ...prev, [key]: track.id }));
       return track.id;
     }
@@ -748,6 +830,7 @@ export function App() {
     setSavingIds(prev => [...prev, key]);
     try {
       const saved = await saveStreamTrack(track);
+      addTasteSeed(track);
       const replace = (list: Track[]) => list.map(item => item.id === track.id ? saved : item);
       setCatalog(replace);
       setSearchResults(replace);

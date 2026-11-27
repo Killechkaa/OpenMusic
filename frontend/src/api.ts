@@ -393,3 +393,141 @@ export function shuffle<T>(items: T[]): T[] {
   }
   return copy;
 }
+
+// ---------------------------------------------------------------------------
+// "Моя волна": locally stored taste profile used by POST /api/catalog/wave
+// ---------------------------------------------------------------------------
+
+const TASTE_KEY = 'openmusic_taste_v1';
+const TASTE_SEED_LIMIT = 15;
+const TASTE_EXCLUDE_LIMIT = 100;
+const TASTE_DISLIKE_LIMIT = 100;
+const TASTE_SKIP_LIMIT = 300;
+
+export interface TasteProfile {
+  seedArtists: string[];
+  seedGenres: string[];
+  excludeIds: string[];
+  dislikedArtists: string[];
+  skipCounts: Record<string, number>;
+}
+
+function emptyTasteProfile(): TasteProfile {
+  return { seedArtists: [], seedGenres: [], excludeIds: [], dislikedArtists: [], skipCounts: {} };
+}
+
+function uniqueStrings(value: unknown, max: number): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    const key = trimmed.toLowerCase();
+    if (!trimmed || seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+function sanitizeSkipCounts(value: unknown): Record<string, number> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const out: Record<string, number> = {};
+  let kept = 0;
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (!key || typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) continue;
+    out[key.slice(0, 120)] = Math.floor(raw);
+    kept += 1;
+    if (kept >= TASTE_SKIP_LIMIT) break;
+  }
+  return out;
+}
+
+export function loadTasteProfile(): TasteProfile {
+  try {
+    const raw = localStorage.getItem(TASTE_KEY);
+    if (!raw) return emptyTasteProfile();
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return emptyTasteProfile();
+    return {
+      seedArtists: uniqueStrings(parsed.seedArtists, TASTE_SEED_LIMIT),
+      seedGenres: uniqueStrings(parsed.seedGenres, TASTE_SEED_LIMIT),
+      excludeIds: uniqueStrings(parsed.excludeIds, TASTE_EXCLUDE_LIMIT),
+      dislikedArtists: uniqueStrings(parsed.dislikedArtists, TASTE_DISLIKE_LIMIT),
+      skipCounts: sanitizeSkipCounts(parsed.skipCounts),
+    };
+  } catch {
+    return emptyTasteProfile();
+  }
+}
+
+function saveTasteProfile(profile: TasteProfile): void {
+  try {
+    localStorage.setItem(TASTE_KEY, JSON.stringify(profile));
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+function pushUnique(list: string[], value: string, max: number): string[] {
+  const key = value.toLowerCase();
+  return [value, ...list.filter((item) => item.toLowerCase() !== key)].slice(0, max);
+}
+
+/** Remember a liked/saved track's artist and genre as wave seeds. */
+export function addTasteSeed(track: Track): TasteProfile {
+  const profile = loadTasteProfile();
+  const artist = String(track.artist || '').trim();
+  const genre = String(track.genre || '').trim();
+  if (artist) profile.seedArtists = pushUnique(profile.seedArtists, artist, TASTE_SEED_LIMIT);
+  if (genre) profile.seedGenres = pushUnique(profile.seedGenres, genre, TASTE_SEED_LIMIT);
+  saveTasteProfile(profile);
+  return profile;
+}
+
+/** Record an early skip: excludes the track and flags an artist after 2 skips. */
+export function recordTasteSkip(track: Track): TasteProfile {
+  const profile = loadTasteProfile();
+  const artist = String(track.artist || '').trim();
+  if (track.id) {
+    profile.excludeIds = pushUnique(profile.excludeIds, track.id, TASTE_EXCLUDE_LIMIT);
+  }
+  if (artist) {
+    const key = artist.toLowerCase();
+    const count = (profile.skipCounts[key] || 0) + 1;
+    profile.skipCounts[key] = count;
+    if (count >= 2) {
+      profile.dislikedArtists = pushUnique(profile.dislikedArtists, artist, TASTE_DISLIKE_LIMIT);
+    }
+    const entries = Object.entries(profile.skipCounts);
+    if (entries.length > TASTE_SKIP_LIMIT) {
+      entries.sort((a, b) => b[1] - a[1]);
+      profile.skipCounts = Object.fromEntries(entries.slice(0, TASTE_SKIP_LIMIT));
+    }
+  }
+  saveTasteProfile(profile);
+  return profile;
+}
+
+/** Ask the backend for the next portion of "Моя волна". */
+export async function fetchWave(profile: TasteProfile, limit = 30): Promise<Track[]> {
+  const response = await apiFetch('/api/catalog/wave', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      seedArtists: profile.seedArtists,
+      seedGenres: profile.seedGenres,
+      excludeIds: profile.excludeIds,
+      dislikedArtists: profile.dislikedArtists,
+      limit,
+    }),
+  }, 30000);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(String(data?.error || `Волна ответила HTTP ${response.status}`));
+  }
+  if (!Array.isArray(data?.tracks)) throw new Error('Некорректный ответ волны');
+  return data.tracks as Track[];
+}
