@@ -6,7 +6,7 @@ import {
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { Playlist, Track } from '../types';
-import { loadCatalogSections, type CatalogSection } from '../api';
+import { loadCatalogSections, fetchWave, loadTasteProfile, type CatalogSection } from '../api';
 import { WaveVisualizer } from './WaveVisualizer';
 
 export interface MoodOption {
@@ -57,19 +57,6 @@ export interface ArtistPick {
   icon: LucideIcon;
 }
 
-/**
- * Editors' picks from the Russian storefront. Artist chips run a live RU
- * catalogue search; the last card starts a genre wave (Russian rap/hyperpop).
- */
-export const RU_PICKS: ArtistPick[] = [
-  { label: 'madk1d', sub: 'гиперпоп · фонк', query: 'madk1d', colors: ['#FF5500', '#E11D48'], icon: Flame },
-  { label: '9mice & Kai Angel', sub: 'новая волна', query: '9mice Kai Angel', colors: ['#FFD600', '#FF5500'], icon: AudioLines },
-  { label: 'FRIENDLY THUG 52', sub: 'NGG · русский рэп', query: 'FRIENDLY THUG 52 NGG', colors: ['#C026D3', '#7C3AED'], icon: Mic2 },
-  { label: 'Платина', sub: 'русский рэп', query: 'Платина', colors: ['#E11D48', '#7C2D12'], icon: Sparkles },
-  { label: 'Saluki', sub: 'мелодичный рэп', query: 'Saluki', colors: ['#FF9E00', '#B91C1C'], icon: Moon },
-  { label: 'Русский рэп / Гиперпоп', sub: 'целая волна', genre: 'Русский рэп', colors: ['#7C3AED', '#06B6D4'], icon: Waves },
-];
-
 function formatTime(secs?: number): string {
   if (!secs || !Number.isFinite(secs)) return '—';
   const minutes = Math.floor(secs / 60);
@@ -79,7 +66,6 @@ function formatTime(secs?: number): string {
 
 function trackBadge(track: Track): string | null {
   if (track.source === 'import') return 'Импорт';
-  if (track.source === 'stream') return 'Стриминг';
   if (track.source !== 'catalog') return null;
   if (track.preview) return 'Превью';
   return track.provider === 'deezer' ? 'Deezer' : 'iTunes';
@@ -90,15 +76,23 @@ const TrackCard: React.FC<{
   isCurrent: boolean;
   isPlaying: boolean;
   isLoading?: boolean;
+  isLiked?: boolean;
+  onToggleLike?: (track: Track) => void;
   onPlay: (track: Track) => void;
-}> = ({ track, isCurrent, isPlaying, isLoading, onPlay }) => {
+}> = ({ track, isCurrent, isPlaying, isLoading, isLiked, onToggleLike, onPlay }) => {
   const badge = trackBadge(track);
   const cover = track.coverUrl || track.artwork;
   return (
-    <button
-      type="button"
+    <div
+      role="button"
+      tabIndex={0}
       className={`media-card ${isCurrent ? 'is-current' : ''} ${isLoading ? 'is-loading' : ''}`}
       onClick={() => onPlay(track)}
+      onKeyDown={(event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault();
+        onPlay(track);
+      }}
     >
       <span className="media-card-cover">
         {cover ? (
@@ -116,11 +110,26 @@ const TrackCard: React.FC<{
               : <Play size={18} fill="currentColor" />}
         </span>
         {badge && <span className="media-card-badge">{badge}</span>}
+        {onToggleLike && (
+          <button
+            type="button"
+            className={`media-card-like ${isLiked ? 'is-liked' : ''}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              onToggleLike(track);
+            }}
+            title={isLiked ? 'Убрать из Любимого' : 'В Любимое'}
+            aria-label={isLiked ? 'Убрать из Любимого' : 'В Любимое'}
+            aria-pressed={!!isLiked}
+          >
+            <Heart size={15} fill={isLiked ? 'currentColor' : 'none'} />
+          </button>
+        )}
       </span>
       <span className="media-card-title">{track.title}</span>
       <span className="media-card-sub">{track.artist}</span>
       <span className="media-card-duration">{formatTime(track.duration)}</span>
-    </button>
+    </div>
   );
 };
 
@@ -185,7 +194,7 @@ interface HomeViewProps {
   mood: string;
   onMood: (mood: string) => void;
   onStartWave: (moodId?: string, genre?: string) => void;
-  onArtist: (query: string) => void;
+  onArtist?: (query: string) => void;
   onPlay: (track: Track) => void;
   likes: string[];
   dislikes: string[];
@@ -200,12 +209,32 @@ interface HomeViewProps {
 export const HomeView: React.FC<HomeViewProps> = ({
   catalog, catalogLoading, catalogSource, library, playlists, currentTrackId,
   isPlaying, analyser, accent, accent2, artwork, loadingTrackId, mood, onMood,
-  onStartWave, onArtist, onPlay, likes, dislikes, onToggleLikeTrack, onDislikeTrack,
+  onStartWave, onPlay, likes, dislikes, onToggleLikeTrack, onDislikeTrack,
   onOpenTrackSettings, onOpenPlaylist, onOpenCatalog, onOpenFullPlayer,
 }) => {
   const [genresOpen, setGenresOpen] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
   const [sections, setSections] = useState<CatalogSection[]>([]);
+  const [recommendations, setRecommendations] = useState<Track[]>([]);
+  const [recLoading, setRecLoading] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    setRecLoading(true);
+    fetchWave(loadTasteProfile(), 20)
+      .then((tracks) => {
+        if (!cancelled) setRecommendations(tracks);
+      })
+      .catch(() => {
+        if (!cancelled) setRecommendations([]);
+      })
+      .finally(() => {
+        if (!cancelled) setRecLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [likes]);
 
   useEffect(() => {
     let cancelled = false;
@@ -230,13 +259,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
   };
 
   const allTracks = [...catalog, ...library];
-
-  const findArtistTrack = (pick: ArtistPick): Track | null => {
-    if (!pick.query) return null;
-    const token = pick.query.split(/\s*&\s*|\s+/)[0].toLowerCase();
-    if (!token) return null;
-    return allTracks.find((track) => track.artist.toLowerCase().includes(token)) || null;
-  };
 
   const waveQueue: Track[] = [];
   const seenQueue = new Set<string>();
@@ -428,72 +450,35 @@ export const HomeView: React.FC<HomeViewProps> = ({
       </section>
 
       <Carousel
-        title="Сейчас в России"
-        subtitle="Актуальные артисты и волны · клик открывает живые треки"
+        title="Рекомендации"
+        subtitle="Персональная подборка на основе вашего Любимого и прослушиваний"
       >
-        {RU_PICKS.map((pick) => {
-          const Icon = pick.icon;
-          const artistTrack = findArtistTrack(pick);
-          const active = !!artistTrack && artistTrack.id === currentTrackId;
-          return (
-            <div
-              key={pick.label}
-              role="button"
-              tabIndex={0}
-              className={`artist-pick ${active ? 'is-active' : ''}`}
-              style={{
-                '--ap1': pick.colors[0],
-                '--ap2': pick.colors[1],
-              } as unknown as React.CSSProperties}
-              onClick={() => {
-                if (pick.query) onArtist(pick.query);
-                else if (pick.genre) {
-                  onMood('genre');
-                  onStartWave('genre', pick.genre);
-                }
-              }}
-              onKeyDown={(event) => {
-                if (event.key !== 'Enter' && event.key !== ' ') return;
-                event.preventDefault();
-                if (pick.query) onArtist(pick.query);
-                else if (pick.genre) {
-                  onMood('genre');
-                  onStartWave('genre', pick.genre);
-                }
-              }}
-            >
-              <span className="artist-pick-glow" aria-hidden="true" />
-              <span className="artist-pick-cover">
-                {artistTrack?.coverUrl || artistTrack?.artwork ? (
-                  <img src={artistTrack.coverUrl || artistTrack.artwork || undefined} alt="" loading="lazy" />
-                ) : (
-                  <span className="artist-pick-glyph"><Icon size={20} /></span>
-                )}
-              </span>
-              <span className="artist-pick-body">
-                <span className="artist-pick-name">{pick.label}</span>
-                <span className="artist-pick-sub">{pick.sub}</span>
-              </span>
-              <span className="artist-pick-arrow" aria-hidden="true">
-                <ChevronRight size={16} />
-              </span>
-              {artistTrack && (
-                <button
-                  type="button"
-                  className="artist-pick-play"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    onPlay(artistTrack);
-                  }}
-                  aria-label={`Слушать ${pick.label}`}
-                  title="Слушать"
-                >
-                  <Play size={15} fill="currentColor" />
-                </button>
-              )}
-            </div>
-          );
-        })}
+        {recLoading && recommendations.length === 0
+          ? Array.from({ length: 7 }).map((_, index) => (
+              <div className="media-card skeleton-card" key={`rec-skeleton-${index}`}>
+                <span className="skeleton-cover" />
+                <span className="skeleton-line" style={{ width: '82%' }} />
+                <span className="skeleton-line" style={{ width: '54%' }} />
+              </div>
+            ))
+          : recommendations.slice(0, 20).map((track) => (
+              <TrackCard
+                key={track.id}
+                track={track}
+                isCurrent={currentTrackId === track.id}
+                isPlaying={isPlaying}
+                isLoading={loadingTrackId === track.id}
+                isLiked={likes.includes(track.id)}
+                onToggleLike={onToggleLikeTrack}
+                onPlay={onPlay}
+              />
+            ))}
+        {!recLoading && recommendations.length === 0 && (
+          <div className="carousel-empty">
+            <Heart size={24} />
+            <span>Добавьте треки в Любимое — и здесь появится персональная подборка.</span>
+          </div>
+        )}
       </Carousel>
 
       <Carousel
@@ -517,6 +502,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 isCurrent={currentTrackId === track.id}
                 isPlaying={isPlaying}
                 isLoading={loadingTrackId === track.id}
+                isLiked={likes.includes(track.id)}
+                onToggleLike={onToggleLikeTrack}
                 onPlay={onPlay}
               />
             ))}
@@ -545,6 +532,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 isCurrent={currentTrackId === track.id}
                 isPlaying={isPlaying}
                 isLoading={loadingTrackId === track.id}
+                isLiked={likes.includes(track.id)}
+                onToggleLike={onToggleLikeTrack}
                 onPlay={onPlay}
               />
             ))}
@@ -578,6 +567,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
               isCurrent={currentTrackId === track.id}
               isPlaying={isPlaying}
               isLoading={loadingTrackId === track.id}
+              isLiked={likes.includes(track.id)}
+              onToggleLike={onToggleLikeTrack}
               onPlay={onPlay}
             />
           ))}
