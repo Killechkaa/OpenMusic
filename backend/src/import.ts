@@ -769,6 +769,12 @@ function extractYandexFromJson(data: any, limit: number): TrackInfo[] {
   const tracks = Array.isArray(playlist?.tracks) ? playlist.tracks : [];
   for (const entry of tracks) push(entry?.track || entry, albumTitle);
 
+  // Public API answers (`result.tracks`) and flat playlist payloads.
+  for (const list of [data?.result?.tracks, data?.tracks, data?.result?.items]) {
+    if (!Array.isArray(list)) continue;
+    for (const entry of list) push(entry?.track || entry, albumTitle);
+  }
+
   const volumes = playlist?.volumes || data?.album?.volumes || data?.result?.album?.volumes;
   if (Array.isArray(volumes)) {
     for (const volume of volumes) {
@@ -825,10 +831,66 @@ function extractYandexFromHtml(html: string, limit: number): TrackInfo[] {
     } catch {}
   }
 
+  const flight = extractYandexFromNextFlight(html, limit);
+  if (flight.length) return flight;
+
   return [];
 }
 
-async function fetchYandexJson(url: URL): Promise<string> {
+/**
+ * Next.js App Router streams the page model as `self.__next_f.push([1,"..."])`
+ * chunks. The payload is an escaped JSON string, so unescape it first and then
+ * read track objects (`"title"` + `"artists"`) or parse it as plain JSON.
+ */
+function extractYandexFromNextFlight(html: string, limit: number): TrackInfo[] {
+  const found: TrackInfo[] = [];
+  const seen = new Set<string>();
+  const push = (title: string, artist: string) => {
+    const info: TrackInfo = {
+      title: cleanMetaText(title),
+      artist: cleanMetaText(artist) || 'Неизвестный исполнитель',
+    };
+    if (!info.title || found.length >= limit) return;
+    const key = `${info.artist}::${info.title}`.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    found.push(info);
+  };
+
+  const patterns = [
+    /"(?:title|name)"\s*:\s*"((?:\\.|[^"\\]){2,180})"[\s\S]{0,400}?"artists"\s*:\s*\[\s*\{[^\]]{0,160}?"name"\s*:\s*"((?:\\.|[^"\\]){2,180})"/gi,
+    /"(?:title|name)"\s*:\s*"((?:\\.|[^"\\]){2,180})"[\s\S]{0,400}?"artists"\s*:\s*\[\s*"((?:\\.|[^"\\]){2,180})"/gi,
+    /"title"\s*:\s*"((?:\\.|[^"\\]){2,180})"[\s\S]{0,400}?"artist"\s*:\s*"((?:\\.|[^"\\]){2,180})"/gi,
+  ];
+
+  for (const match of html.matchAll(/self\.__next_f\.push\(\s*\[\s*\d*\s*,\s*"((?:\\[\s\S]|[^"\\])*)"\s*\]\s*\)/g)) {
+    let payload: string;
+    try {
+      payload = JSON.parse(`"${match[1]}"`);
+    } catch {
+      continue;
+    }
+
+    try {
+      const parsed = JSON.parse(payload);
+      const tracks = extractYandexFromJson(parsed, limit);
+      if (tracks.length) return tracks;
+    } catch {}
+
+    const text = payload.replace(/\\u002F/gi, '/').replace(/\\"/g, '"');
+    for (const pattern of patterns) {
+      let hit: RegExpExecArray | null;
+      while ((hit = pattern.exec(text)) !== null) {
+        push(decodeJsonString(hit[1]), decodeJsonString(hit[2]));
+        if (found.length >= limit) return found;
+      }
+    }
+  }
+
+  return found.slice(0, limit);
+}
+
+async function fetchYandexJson(url: URL, extraHeaders: Record<string, string> = {}): Promise<string> {
   await assertPublicUrl(url);
   const timer = withTimeout(PAGE_FETCH_TIMEOUT_MS);
   try {
@@ -839,6 +901,7 @@ async function fetchYandexJson(url: URL): Promise<string> {
         'Accept-Language': 'ru,en;q=0.9',
         'Referer': 'https://music.yandex.ru/',
         'X-Retpath-Y': 'https://music.yandex.ru/',
+        ...extraHeaders,
       },
       signal: timer.signal,
     });
@@ -860,8 +923,11 @@ async function fetchYandexJson(url: URL): Promise<string> {
 async function fetchYandexCollection(url: URL): Promise<{ title: string; items: TrackInfo[] }> {
   const limit = MAX_PLAYLIST_TRACKS;
   let handler: URL | null = null;
+  let uuid = '';
   const playlistMatch = url.pathname.match(/\/users\/([^/]+)\/playlists\/(\d+)/i);
   const albumMatch = url.pathname.match(/\/album\/(\d+)/i);
+  // New share links: /playlists/lk.f9a9dc25-...
+  const uuidMatch = url.pathname.match(/^\/playlists\/([^/?#]+)/i);
 
   if (playlistMatch) {
     handler = new URL('https://music.yandex.ru/handlers/playlist.jsx');
@@ -872,6 +938,8 @@ async function fetchYandexCollection(url: URL): Promise<{ title: string; items: 
     handler = new URL('https://music.yandex.ru/handlers/album.jsx');
     handler.searchParams.set('albumId', albumMatch[1]);
     handler.searchParams.set('lang', 'ru');
+  } else if (uuidMatch) {
+    uuid = decodeURIComponent(uuidMatch[1]).replace(/\/+$/, '');
   }
 
   if (handler) {
@@ -887,6 +955,57 @@ async function fetchYandexCollection(url: URL): Promise<{ title: string; items: 
     } catch (err) {
       console.warn('[Import] Yandex handler failed:', shortError(err));
     }
+  }
+
+  if (uuid) {
+    const encoded = encodeURIComponent(uuid);
+    const pageUrl = new URL(`https://music.yandex.ru/playlists/${encoded}`);
+
+    const jsonEndpoints: Array<{ url: URL; headers: Record<string, string> }> = [
+      {
+        url: new URL(`https://api.music.yandex.net/playlists/${encoded}`),
+        headers: { 'X-Yandex-Music-Client': 'YandexMusicAndroid/24023621' },
+      },
+      {
+        url: new URL(`https://music.yandex.net/playlists/${encoded}`),
+        headers: { 'X-Yandex-Music-Client': 'YandexMusicAndroid/24023621' },
+      },
+      {
+        url: new URL('https://music.yandex.ru/handlers/playlist.jsx?lang=ru&uuid=' + encodeURIComponent(uuid)),
+        headers: {
+          'Referer': pageUrl.toString(),
+          'X-Retpath-Y': pageUrl.toString(),
+        },
+      },
+    ];
+
+    for (const endpoint of jsonEndpoints) {
+      try {
+        const data = JSON.parse(await fetchYandexJson(endpoint.url, endpoint.headers));
+        const items = extractYandexFromJson(data, limit);
+        if (items.length) {
+          const title = cleanMetaText(
+            data?.result?.title || data?.playlist?.title || data?.title || ''
+          );
+          return { title: title || 'Яндекс Музыка', items };
+        }
+      } catch (err) {
+        console.warn('[Import] Yandex uuid endpoint failed:', shortError(err));
+      }
+    }
+
+    try {
+      const html = await fetchTextSafe(pageUrl, 'text/html,application/xhtml+xml');
+      const items = extractYandexFromHtml(html, limit);
+      if (items.length) {
+        const rawTitle = readMeta(html, ['og:title', 'twitter:title', 'title']) || readTitleTag(html);
+        return { title: cleanMetaText(rawTitle) || 'Яндекс Музыка', items };
+      }
+    } catch (err) {
+      console.warn('[Import] Yandex uuid page failed:', shortError(err));
+    }
+
+    throw new MetadataError('Не удалось получить треки Яндекс Музыки');
   }
 
   const html = await fetchTextSafe(url, 'text/html,application/xhtml+xml');
