@@ -14,7 +14,7 @@ import { resolveNetworkChannel } from './downloader.js';
 const UA = 'OpenMusic/2.0 catalog';
 const MAX_HEADER_BYTES = 32 * 1024;
 
-function openTunnel(
+export function openTunnel(
   proxy: URL,
   host: string,
   port: number,

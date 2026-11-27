@@ -5,8 +5,10 @@ import { promises as fsp } from 'fs';
 import http from 'http';
 import type { IncomingMessage } from 'http';
 import https from 'https';
+import net from 'net';
 import os from 'os';
 import path from 'path';
+import tls from 'tls';
 import type { Response } from 'express';
 import {
   GetObjectCommand,
@@ -15,6 +17,9 @@ import {
 } from '@aws-sdk/client-s3';
 import { BUCKET_NAME, s3Client } from './s3.js';
 import { ensureYtDlpBinary } from './ytdlp.js';
+import { openTunnel } from './catalogProxy.js';
+import { normalizeProxy, resolveNetworkChannel } from './downloader.js';
+import type { NetworkChannel } from './downloader.js';
 import { db } from './db.js';
 import type { Track } from './db.js';
 
@@ -109,7 +114,7 @@ export async function getCachedObject(
   }
 }
 
-function runYtDlp(args: string[]): Promise<string> {
+function runYtDlp(args: string[], timeoutMs?: number): Promise<string> {
   return ensureYtDlpBinary().then(
     (binaryPath) =>
       new Promise<string>((resolve, reject) => {
@@ -121,6 +126,22 @@ function runYtDlp(args: string[]): Promise<string> {
         let stdout = '';
         let stderr = '';
         let settled = false;
+        let timer: NodeJS.Timeout | null = null;
+
+        const finish = (err: Error | null, value = '') => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          if (err) reject(err);
+          else resolve(value);
+        };
+
+        if (timeoutMs && timeoutMs > 0) {
+          timer = setTimeout(() => {
+            child.kill();
+            finish(new Error(`yt-dlp timed out after ${timeoutMs}ms`));
+          }, timeoutMs);
+        }
 
         child.stdout?.on('data', (chunk: Buffer) => {
           if (stdout.length < MAX_STDOUT_BYTES) stdout += chunk.toString('utf8');
@@ -129,20 +150,14 @@ function runYtDlp(args: string[]): Promise<string> {
           if (stderr.length < MAX_STDERR_BYTES) stderr += chunk.toString('utf8');
         });
 
-        child.on('error', (err) => {
-          if (settled) return;
-          settled = true;
-          reject(err);
-        });
+        child.on('error', (err) => finish(err));
 
         child.on('close', (code) => {
-          if (settled) return;
-          settled = true;
           if (code === 0) {
-            resolve(stdout);
+            finish(null, stdout);
             return;
           }
-          reject(
+          finish(
             new Error(
               stderr.trim() || `yt-dlp exited with code ${String(code)}`
             )
@@ -150,6 +165,116 @@ function runYtDlp(args: string[]): Promise<string> {
         });
       })
   );
+}
+
+/* ------------------------------------------------------------------ *
+ * Network channel (proxy) helpers
+ * ------------------------------------------------------------------ */
+
+let channelCache: { at: number; channel: NetworkChannel } | null = null;
+
+/** YTDLP_PROXY / HTTPS_PROXY win, otherwise reuse the auto-detected channel. */
+async function getNetworkChannel(): Promise<NetworkChannel> {
+  const fromEnv = normalizeProxy(
+    process.env.YTDLP_PROXY || process.env.HTTPS_PROXY || process.env.https_proxy || ''
+  );
+  if (fromEnv) {
+    return { mode: 'manual-proxy', proxy: fromEnv, source: 'env' };
+  }
+  if (channelCache && Date.now() - channelCache.at < 60_000) {
+    return channelCache.channel;
+  }
+  const channel = await resolveNetworkChannel();
+  channelCache = { at: Date.now(), channel };
+  return channel;
+}
+
+function proxyArgs(proxy: string | null): string[] {
+  return proxy ? ['--proxy', proxy] : [];
+}
+
+function searchQuery(meta: StreamTrackMeta): string {
+  return `${meta.artist} - ${meta.title}`;
+}
+
+function extractDirectUrl(stdout: string): string | null {
+  const line = stdout
+    .split(/\r?\n/)
+    .map((item) => item.trim())
+    .find((item) => item.length > 0);
+  return line ?? null;
+}
+
+/**
+ * One fast yt-dlp call: search + direct audio url in the same process.
+ * YouTube is the primary source, SoundCloud is the instant fallback.
+ */
+async function resolveFastAudioUrl(
+  meta: StreamTrackMeta,
+  channel: NetworkChannel
+): Promise<string> {
+  const attempts: Array<{ target: string; label: string }> = [
+    { target: `ytsearch1:${searchQuery(meta)} Official Audio`, label: 'YouTube' },
+    { target: `scsearch1:${searchQuery(meta)}`, label: 'SoundCloud' },
+  ];
+
+  let lastError: unknown = null;
+  for (const attempt of attempts) {
+    try {
+      const stdout = await runYtDlp(
+        [
+          '--no-playlist',
+          '--no-warnings',
+          '--socket-timeout', '8',
+          '--match-filter', 'duration > 45 & duration < 600',
+          '--extractor-args', 'youtube:player_client=android,web',
+          ...proxyArgs(channel.proxy),
+          '-f', 'bestaudio[ext=m4a]/bestaudio',
+          '-g',
+          attempt.target,
+        ],
+        8_000
+      );
+      const url = extractDirectUrl(stdout);
+      if (url) return url;
+      lastError = new Error(`yt-dlp returned no url (${attempt.label})`);
+    } catch (err) {
+      lastError = err;
+      console.warn(
+        `[stream] ${attempt.label} miss for ${searchQuery(meta)}:`,
+        (err as Error)?.message ?? err
+      );
+    }
+  }
+
+  throw new StreamNotFoundError(
+    `No playable source for ${meta.artist} - ${meta.title}: ${
+      (lastError as Error)?.message ?? 'unknown error'
+    }`
+  );
+}
+
+function createProxyAgent(proxyUrl: string, target: URL): http.Agent {
+  const secure = target.protocol !== 'http:';
+  const host = target.hostname;
+  const port = Number(target.port) || (secure ? 443 : 80);
+  const createConnection = (_opts: any, callback: (err: Error | null, socket?: net.Socket) => void) => {
+    openTunnel(new URL(proxyUrl), host, port, 10_000)
+      .then((socket) => {
+        if (!secure) {
+          callback(null, socket);
+          return;
+        }
+        const secureSocket = tls.connect({ socket, servername: host });
+        secureSocket.once('secureConnect', () => callback(null, secureSocket));
+        secureSocket.once('error', (err) => callback(err));
+      })
+      .catch((err: Error) => callback(err));
+  };
+
+  return secure
+    ? new https.Agent({ keepAlive: false, createConnection: createConnection as any })
+    : new http.Agent({ keepAlive: false, createConnection: createConnection as any });
 }
 
 function parseSearchEntries(raw: string): SearchEntry[] {
