@@ -1,6 +1,8 @@
 import { Router, Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import fs from 'fs';
+import http from 'http';
+import https from 'https';
 import net from 'net';
 import dns from 'dns';
 import path from 'path';
@@ -84,6 +86,8 @@ interface WorkItem {
 interface ImportPlan {
   items: WorkItem[];
   playlistTitle?: string;
+  /** `list` marks a pasted multi-line track list rather than a service collection. */
+  kind?: 'list';
 }
 
 interface ImportJob {
@@ -890,34 +894,102 @@ function extractYandexFromNextFlight(html: string, limit: number): TrackInfo[] {
   return found.slice(0, limit);
 }
 
-async function fetchYandexJson(url: URL, extraHeaders: Record<string, string> = {}): Promise<string> {
-  await assertPublicUrl(url);
-  const timer = withTimeout(PAGE_FETCH_TIMEOUT_MS);
-  try {
-    const res = await fetch(url, {
-      headers: {
-        'User-Agent': BROWSER_UA,
-        'Accept': 'application/json',
-        'Accept-Language': 'ru,en;q=0.9',
-        'Referer': 'https://music.yandex.ru/',
-        'X-Retpath-Y': 'https://music.yandex.ru/',
-        ...extraHeaders,
+interface YandexHttpResponse {
+  status: number;
+  location?: string;
+  body: string;
+}
+
+/**
+ * One raw request to Yandex over Node's core http/https client. That client
+ * never reads HTTP(S)_PROXY, so the request goes straight to Yandex even when a
+ * foreign proxy is exported in the environment (which otherwise yields the
+ * "Яндекс Музыка недоступна в вашем регионе" stub).
+ */
+function requestYandexOnce(
+  url: URL,
+  extraHeaders: Record<string, string>
+): Promise<YandexHttpResponse> {
+  return new Promise((resolve, reject) => {
+    const transport = url.protocol === 'http:' ? http : https;
+    const req = transport.request(
+      url,
+      {
+        method: 'GET',
+        headers: {
+          'User-Agent': BROWSER_UA,
+          'Accept': 'application/json',
+          'Accept-Language': 'ru,en;q=0.9',
+          'Referer': 'https://music.yandex.ru/',
+          'X-Retpath-Y': 'https://music.yandex.ru/',
+          'Connection': 'close',
+          ...extraHeaders,
+        },
       },
-      signal: timer.signal,
-    });
-    if (!res.ok) throw new MetadataError(`Яндекс Музыка ответила HTTP ${res.status}`);
-    const text = await res.text();
-    if (text.length > MAX_PAGE_BYTES) throw new MetadataError('Ответ Яндекс Музыки слишком большой');
-    return text;
-  } catch (err) {
-    if (err instanceof MetadataError) throw err;
-    if ((err as any)?.name === 'AbortError') {
-      throw new MetadataError('Яндекс Музыка не ответила за 5 секунд');
+      (res) => {
+        const status = res.statusCode || 0;
+        const location = res.headers.location;
+
+        if (REDIRECT_CODES.has(status) && location) {
+          res.resume();
+          resolve({ status, location, body: '' });
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on('data', (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > MAX_PAGE_BYTES) {
+            req.destroy(new MetadataError('Ответ Яндекс Музыки слишком большой'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => resolve({ status, body: Buffer.concat(chunks).toString('utf8') }));
+        res.on('error', reject);
+      }
+    );
+
+    req.setTimeout(PAGE_FETCH_TIMEOUT_MS, () => req.destroy(new Error('yandex-timeout')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function fetchYandexJson(url: URL, extraHeaders: Record<string, string> = {}): Promise<string> {
+  let current = new URL(url.toString());
+
+  for (let hop = 0; hop <= 3; hop++) {
+    await assertPublicUrl(current);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('yandex-timeout')), PAGE_FETCH_TIMEOUT_MS);
+      });
+      const res = await Promise.race([requestYandexOnce(current, extraHeaders), timeout]);
+
+      if (REDIRECT_CODES.has(res.status) && res.location) {
+        current = new URL(res.location, current);
+        continue;
+      }
+      if (res.status < 200 || res.status >= 300) {
+        throw new MetadataError(`Яндекс Музыка ответила HTTP ${res.status}`);
+      }
+      return res.body;
+    } catch (err) {
+      if (err instanceof MetadataError) throw err;
+      if ((err as any)?.name === 'AbortError' || /yandex-timeout|timed? ?out|aborted/i.test(String((err as any)?.message || ''))) {
+        throw new MetadataError('Яндекс Музыка не ответила за 5 секунд');
+      }
+      throw new MetadataError('Не удалось получить данные Яндекс Музыки');
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-    throw new MetadataError('Не удалось получить данные Яндекс Музыки');
-  } finally {
-    timer.clear();
   }
+
+  throw new MetadataError('Слишком много перенаправлений');
 }
 
 async function fetchYandexCollection(url: URL): Promise<{ title: string; items: TrackInfo[] }> {
@@ -1017,7 +1089,60 @@ async function fetchYandexCollection(url: URL): Promise<{ title: string; items: 
   return { title: cleanMetaText(rawTitle) || 'Яндекс Музыка', items };
 }
 
+function pad2(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+/**
+ * Parse a pasted multi-line list in the `Исполнитель - Название` /
+ * `Исполнитель — Название` format (numbering like `1. ` is stripped).
+ */
+function parseTrackLines(text: string, limit: number): TrackInfo[] {
+  const found: TrackInfo[] = [];
+  const seen = new Set<string>();
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    if (found.length >= limit) break;
+
+    let line = rawLine.replace(/\u00a0/g, ' ').trim();
+    if (!line) continue;
+    line = line.replace(/^(?:\d{1,3}[.)\]]|[-*•·])\s+/, '').trim();
+    if (!line || /^https?:\/\//i.test(line)) continue;
+
+    const match = line.match(/^(.{1,180}?)\s+[-\u2013\u2014]\s+(.{1,180})$/);
+    const artist = match ? match[1].trim() : 'Неизвестный исполнитель';
+    const title = (match ? match[2] : line).trim();
+    if (!title) continue;
+
+    const key = `${artist}::${title}`.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    found.push({ title: title.slice(0, 180), artist: artist.slice(0, 180) });
+  }
+
+  return found;
+}
+
 async function buildImportPlan(query: string): Promise<ImportPlan> {
+  // Pasted multi-line track list: build a collection plan straight away.
+  const lines = query.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length > 1) {
+    const tracks = parseTrackLines(query, MAX_PLAYLIST_TRACKS);
+    if (!tracks.length) {
+      throw new InvalidTargetError('Не удалось распознать список. Формат: Исполнитель - Название');
+    }
+    const now = new Date();
+    return {
+      kind: 'list',
+      playlistTitle: `Список треков ${pad2(now.getDate())}.${pad2(now.getMonth() + 1)}`,
+      items: tracks.map((info) => ({
+        target: `ytsearch1:${`${info.artist} - ${info.title}`.slice(0, 300)}`,
+        hint: info,
+      })),
+    };
+  }
+
   // Plain text search: one track.
   if (!/^https?:\/\//i.test(query)) {
     return { items: [await resolveTarget(query)] };
@@ -1488,8 +1613,13 @@ progressRouter.get('/:id', authenticateToken, (req: AuthRequest, res: Response) 
 
 router.post('/import', authenticateToken, importLimiter, async (req: AuthRequest, res: Response) => {
   const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
-  if (query.length < 3 || query.length > 300) {
-    return res.status(400).json({ error: 'Укажите название трека или ссылку (3–300 символов)' });
+  const isTrackList = query.includes('\n');
+  if (query.length < 3 || query.length > (isTrackList ? 20_000 : 300)) {
+    return res.status(400).json({
+      error: isTrackList
+        ? 'Список слишком длинный (до 250 строк)'
+        : 'Укажите название трека или ссылку (3–300 символов)',
+    });
   }
 
   pruneJobs();
@@ -1514,22 +1644,23 @@ router.post('/import', authenticateToken, importLimiter, async (req: AuthRequest
   void (async () => {
     try {
       const plan = await buildImportPlan(query);
+      const collectionWord = plan.kind === 'list' ? 'Список' : 'Альбом';
       job.total = plan.items.length;
       job.stage = 'download';
       setProgress(job, {
         message: plan.playlistTitle
-          ? `Альбом «${plan.playlistTitle}» · 0 из ${plan.items.length} треков`
+          ? `${collectionWord} «${plan.playlistTitle}» · 0 из ${plan.items.length} треков`
           : `Загружаем аудио в S3-облако...`,
       });
 
       // Collections are saved instantly as stream tracks: metadata is enriched
       // in parallel batches, while audio caching continues in the background.
-      if (plan.items.length > 1) {
+      if (plan.items.length > 1 || plan.kind === 'list') {
         const infos = await enrichPlanItems(plan.items, (done, total) => {
           setProgress(job, {
             current: done,
             message: plan.playlistTitle
-              ? `Альбом «${plan.playlistTitle}» · ${done} из ${total} треков`
+              ? `${collectionWord} «${plan.playlistTitle}» · ${done} из ${total} треков`
               : `Обогащаем метаданные · ${done} из ${total}`,
           });
         });
