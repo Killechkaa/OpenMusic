@@ -306,7 +306,7 @@ async function itunesTrending(limit: number): Promise<StreamTrack[]> {
     );
     const results: any[] = Array.isArray(feed?.feed?.results) ? feed.feed.results : [];
     const tracks = results
-      .map((raw) => {
+      .map((raw): StreamTrack | null => {
         const externalId = String(raw?.url || '').match(/[?&]i=(\d+)/)?.[1];
         if (!externalId) return null;
         return {

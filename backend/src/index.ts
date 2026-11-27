@@ -18,7 +18,8 @@ import importRouter, { progressRouter } from './import.js';
 import playlistsRouter from './playlists.js';
 import { ensureYtDlpBinary } from './ytdlp.js';
 import { testDownloader, resolveNetworkChannel } from './downloader.js';
-import catalogRouter, { playRemoteHandler } from './catalog.js';
+import catalogRouter from './catalog.js';
+import streamRouter from './stream.js';
 import lyricsRouter from './lyrics.js';
 
 dotenv.config();
@@ -107,13 +108,11 @@ app.use('/api/auth/login', authLimiter);
 
 // Routes
 app.use('/api/auth', authRouter);
-// Catalog playback can take a while on a cold yt-dlp download, so mount it
-// before the import router and keep the JSON body limit generous.
-app.post('/api/tracks/play-remote', playRemoteHandler);
 app.use('/api/tracks', importRouter);
 app.use('/api/tracks', tracksRouter);
 app.use('/api/playlists', playlistsRouter);
 app.use('/api/catalog', catalogRouter);
+app.use('/api/stream', streamRouter);
 app.use('/api/lyrics', lyricsRouter);
 
 // Settings (desktop app persistence)

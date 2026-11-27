@@ -9,11 +9,15 @@ export interface Track {
   userId: string;
   createdAt: string;
   // Catalog / external tracks
-  source?: 'local' | 'catalog' | 'demo' | 'import';
+  source?: 'local' | 'catalog' | 'stream' | 'demo' | 'import';
   externalUrl?: string;
   externalId?: string;
   artwork?: string | null;
   artworkKey?: string | null;
+  /** Cover returned by the streaming/catalog metadata endpoint. */
+  coverUrl?: string;
+  /** Duration in milliseconds (streaming API shape). */
+  durationMs?: number;
   duration?: number;
   genre?: string;
   album?: string;

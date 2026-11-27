@@ -78,6 +78,7 @@ function formatTime(secs?: number): string {
 
 function trackBadge(track: Track): string | null {
   if (track.source === 'import') return 'Импорт';
+  if (track.source === 'stream') return 'Стриминг';
   if (track.source !== 'catalog') return null;
   if (track.preview) return 'Превью';
   return track.provider === 'deezer' ? 'Deezer' : 'iTunes';
@@ -91,6 +92,7 @@ const TrackCard: React.FC<{
   onPlay: (track: Track) => void;
 }> = ({ track, isCurrent, isPlaying, isLoading, onPlay }) => {
   const badge = trackBadge(track);
+  const cover = track.coverUrl || track.artwork;
   return (
     <button
       type="button"
@@ -98,8 +100,8 @@ const TrackCard: React.FC<{
       onClick={() => onPlay(track)}
     >
       <span className="media-card-cover">
-        {track.artwork ? (
-          <img src={track.artwork} alt="" loading="lazy" />
+        {cover ? (
+          <img src={cover} alt="" loading="lazy" />
         ) : (
           <span className="media-card-fallback" style={{ background: 'linear-gradient(135deg, var(--accent-soft), rgba(139,92,246,0.25))' }}>
             <Music size={30} />
@@ -280,11 +282,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
               <div className="wave-queue-list">
                 {waveQueue.length ? waveQueue.map((track) => {
                   const liked = likes.includes(track.id);
+                  const cover = track.coverUrl || track.artwork;
                   return (
                     <div className="wave-queue-item" key={track.id}>
                       <span className="wave-queue-cover">
-                        {track.artwork
-                          ? <img src={track.artwork} alt="" loading="lazy" />
+                        {cover
+                          ? <img src={cover} alt="" loading="lazy" />
                           : <Music size={16} />}
                       </span>
                       <span className="wave-queue-meta">
@@ -445,8 +448,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
             >
               <span className="artist-pick-glow" aria-hidden="true" />
               <span className="artist-pick-cover">
-                {artistTrack?.artwork ? (
-                  <img src={artistTrack.artwork} alt="" loading="lazy" />
+                {artistTrack?.coverUrl || artistTrack?.artwork ? (
+                  <img src={artistTrack.coverUrl || artistTrack.artwork || undefined} alt="" loading="lazy" />
                 ) : (
                   <span className="artist-pick-glyph"><Icon size={20} /></span>
                 )}

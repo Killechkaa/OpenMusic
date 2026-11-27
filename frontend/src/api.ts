@@ -178,12 +178,12 @@ export function cacheGetValue<T>(key: string): T | null {
 }
 
 // ---------------------------------------------------------------------------
-// Catalog: metadata only (iTunes / Deezer) + yt-dlp → S3 playback
+// Catalog: metadata only (iTunes / Deezer) + instant yt-dlp streaming
 //
 // The home screen receives lightweight cards with cover art from the public
-// metadata APIs. Audio is prepared lazily on the first Play: the backend asks
-// yt-dlp for the matching stream, stores it in S3 and returns a normal track
-// that is served with HTTP Range (206) support.
+// metadata APIs. Playback goes straight through /api/stream/play: the backend
+// proxies yt-dlp (or serves the S3 cache with HTTP Range 206) while saving the
+// file in the background. The next queue item can be warmed with /prefetch.
 // ---------------------------------------------------------------------------
 
 export type CatalogSource = 'backend' | 'cache';
@@ -263,45 +263,77 @@ export async function searchCatalogCached(
   return { tracks: [], source: 'cache' };
 }
 
-/** Resolves a metadata card into a real S3 track (downloads it on first play). */
-export async function resolveCatalogTrack(track: Track, signal?: AbortSignal): Promise<Track> {
-  const response = await apiFetch(
-    '/api/tracks/play-remote',
-    {
+/** Track that is played through the streaming endpoint (metadata card). */
+export function isStreamTrack(track: Track): boolean {
+  return track.source === 'stream' || track.source === 'catalog';
+}
+
+function trackDurationSec(track: Track): number | null {
+  if (typeof track.duration === 'number' && track.duration > 0) return Math.round(track.duration);
+  if (typeof track.durationMs === 'number' && track.durationMs > 0) return Math.round(track.durationMs / 1000);
+  return null;
+}
+
+/** Instant streaming URL: S3 cache (206 Range) or a live yt-dlp proxy. */
+export function getStreamPlayUrl(track: Track): string {
+  const params = new URLSearchParams();
+  params.set('artist', track.artist || '');
+  params.set('title', track.title || '');
+  const duration = trackDurationSec(track);
+  if (duration) params.set('duration', String(duration));
+  const cover = track.coverUrl || track.artwork || '';
+  if (cover) params.set('coverUrl', cover);
+  if (track.album) params.set('album', track.album);
+  return apiUrl(`/api/stream/play?${params.toString()}`);
+}
+
+/** Warm the S3 cache for an upcoming track (fire-and-forget). */
+export async function prefetchStreamTrack(track: Track): Promise<void> {
+  try {
+    await apiFetch('/api/stream/prefetch', {
       method: 'POST',
-      signal: signal ?? null,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        id: track.id,
-        externalId: track.externalId,
-        provider: track.provider,
-        title: track.title,
         artist: track.artist,
-        album: track.album,
-        artwork: track.artwork,
-        duration: track.duration,
-        genre: track.genre,
-        externalUrl: track.externalUrl,
+        title: track.title,
+        duration: trackDurationSec(track) ?? undefined,
       }),
+    }, 20000);
+  } catch {
+    /* prefetch is best-effort */
+  }
+}
+
+/** Persists a streamed track in the user's library (JWT required). */
+export async function saveStreamTrack(track: Track): Promise<Track> {
+  const token = localStorage.getItem('token');
+  if (!token) throw new Error('Требуется вход в аккаунт');
+
+  const response = await apiFetch('/api/stream/save', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
     },
-    150_000,
-  );
+    body: JSON.stringify({
+      id: track.id,
+      title: track.title,
+      artist: track.artist,
+      album: track.album,
+      duration: trackDurationSec(track) ?? undefined,
+      durationMs: track.durationMs,
+      coverUrl: track.coverUrl || track.artwork || undefined,
+      artwork: track.artwork || track.coverUrl || undefined,
+      genre: track.genre,
+      externalId: track.externalId,
+      provider: track.provider,
+    }),
+  }, 60000);
   const data = await response.json().catch(() => ({}));
   if (!response.ok || !data?.track) {
-    throw new Error(String(data?.error || 'Не удалось подготовить аудиопоток'));
+    throw new Error(String(data?.error || 'Не удалось сохранить трек'));
   }
-  return { ...(data.track as Track), resolved: true };
-}
-
-export function isCatalogTrack(track: Track): boolean {
-  return track.source === 'catalog';
-}
-
-/** Metadata card that has not been downloaded to S3 yet. */
-export function isUnresolvedCatalog(track: Track): boolean {
-  return track.source === 'catalog'
-    && !track.resolved
-    && !String(track.s3Key || '').startsWith('tracks/');
+  return data.track as Track;
 }
 
 /** Range-capable S3 stream for a resolved track. */
@@ -312,7 +344,7 @@ export function localStreamUrl(track: Track): string {
 /** Cached cover stored in S3 next to the audio (resolved tracks only). */
 export function trackArtworkUrl(track: Track): string | null {
   if (track.artworkKey) return apiUrl(`/api/catalog/artwork/${encodeURIComponent(track.id)}`);
-  return track.artwork || null;
+  return track.coverUrl || track.artwork || null;
 }
 
 export function shuffle<T>(items: T[]): T[] {

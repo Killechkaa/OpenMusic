@@ -35,7 +35,7 @@ export interface Track {
   s3Key: string;
   userId: string;
   createdAt: string;
-  source?: 'local' | 'demo' | 'catalog' | 'import';
+  source?: 'local' | 'demo' | 'catalog' | 'import' | 'stream';
   externalUrl?: string;
   externalId?: string;
   duration?: number;

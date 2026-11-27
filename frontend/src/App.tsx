@@ -20,8 +20,8 @@ import {
 } from './audio';
 import { prefetchLyrics } from './lyrics';
 import {
-  apiFetch, cacheGetValue, cacheSet, isNativeApp,
-  isUnresolvedCatalog, loadCatalog, localStreamUrl, resolveCatalogTrack,
+  apiFetch, cacheGetValue, cacheSet, getStreamPlayUrl, isNativeApp, isStreamTrack,
+  loadCatalog, localStreamUrl, prefetchStreamTrack, saveStreamTrack,
   searchCatalogCached, setApiBase, shuffle, trackArtworkUrl, type CatalogSource,
 } from './api';
 import {
@@ -100,7 +100,6 @@ export function App() {
   const [catalogStatus, setCatalogStatus] = useState('');
   const [savedCatalogIds, setSavedCatalogIds] = useState<Record<string, string>>({});
   const [savingIds, setSavingIds] = useState<string[]>([]);
-  const [resolvingTrackId, setResolvingTrackId] = useState<string | null>(null);
   const [mood, setMood] = useState('energetic');
 
   // ---- User & Modals ----
@@ -143,7 +142,8 @@ export function App() {
   const playRequestIdRef = useRef(0);
   const playAbortRef = useRef<AbortController | null>(null);
   const prefetchedStreamsRef = useRef<Set<string>>(new Set());
-  const prefetchedResolutionsRef = useRef<Set<string>>(new Set());
+  const prefetchProgressGuardRef = useRef<string | null>(null);
+  const audioErrorTimerRef = useRef<number | null>(null);
   const eqRef = useRef<EqSettings>(eqSettings);
   const statusTimerRef = useRef<number | null>(null);
   const footerTouchRef = useRef<{ y: number; time: number } | null>(null);
@@ -341,7 +341,8 @@ export function App() {
     setUser(null);
   };
 
-  const streamUrlFor = (track: Track): string => localStreamUrl(track);
+  const streamUrlFor = (track: Track): string =>
+    isStreamTrack(track) ? getStreamPlayUrl(track) : localStreamUrl(track);
 
   /** Hard-stop the element so a late response can never be heard over a new track. */
   const resetAudioElement = () => {
@@ -362,7 +363,16 @@ export function App() {
   };
 
   const prefetchStream = (track?: Track | null) => {
-    if (!track || isUnresolvedCatalog(track)) return;
+    if (!track) return;
+    if (isStreamTrack(track)) {
+      // Warm the S3 cache through the dedicated endpoint; the stream URL is
+      // then served from disk on the actual Play.
+      const key = `stream:${track.artist}:${track.title}`;
+      if (prefetchedStreamsRef.current.has(key)) return;
+      prefetchedStreamsRef.current.add(key);
+      void prefetchStreamTrack(track);
+      return;
+    }
     const url = streamUrlFor(track);
     if (!url || prefetchedStreamsRef.current.has(url)) return;
     prefetchedStreamsRef.current.add(url);
@@ -383,17 +393,6 @@ export function App() {
     const index = list.findIndex((item) => item.id === track.id);
     const upcoming = index >= 0 ? list[index + 1] : list[0];
     if (!upcoming || upcoming.id === track.id) return;
-
-    if (isUnresolvedCatalog(upcoming)) {
-      // Warm the backend/yt-dlp cache for the next card. The resolve is
-      // idempotent (backend `inflight` map), so pressing Next stays instant.
-      if (prefetchedResolutionsRef.current.has(upcoming.id)) return;
-      prefetchedResolutionsRef.current.add(upcoming.id);
-      void resolveCatalogTrack(upcoming).catch(() => {
-        prefetchedResolutionsRef.current.delete(upcoming.id);
-      });
-      return;
-    }
     prefetchStream(upcoming);
   };
 
@@ -455,57 +454,15 @@ export function App() {
     prefetchLyrics(track);
   };
 
-  /**
-   * Catalog cards only carry metadata. On the first play the backend searches
-   * yt-dlp, stores the audio in S3 and returns a normal track, which is then
-   * streamed with Range support. Subsequent plays are instant and cached.
-   */
-  const playCatalogTrack = async (
-    track: Track,
-    queue: Track[] | undefined,
-    requestId: number,
-    controller: AbortController,
-  ) => {
-    if (requestId !== playRequestIdRef.current) return;
-    if (queue) queueRef.current = queue;
-    setCurrentTrack(track);
-    setIsPlaying(false);
-    setResolvingTrackId(track.id);
-    flash(`Готовим «${track.title}» · yt-dlp → S3…`, 5000);
-
-    try {
-      const resolved = await resolveCatalogTrack(track, controller.signal);
-      // Ignore a stale response completely: it must not touch the queue,
-      // current track or audio element of the track the user picked later.
-      if (requestId !== playRequestIdRef.current || controller.signal.aborted) return;
-
-      const replace = (list: Track[]) => list.map((item) => item.id === track.id ? resolved : item);
-
-      setCatalog(replace);
-      setSearchResults(replace);
-      queueRef.current = replace(queueRef.current.length ? queueRef.current : (queue || []));
-      setTracks((prev) => prev.some((item) => item.id === resolved.id) ? replace(prev) : [...prev, resolved]);
-
-      setResolvingTrackId(null);
-      playResolvedTrack(resolved, queueRef.current, requestId);
-      flash(
-        resolved.preview
-          ? `«${resolved.title}» · играет 30-секундное превью из S3`
-          : `«${resolved.title}» сохранён в S3 и играет`,
-        4200,
-      );
-    } catch (err: any) {
-      if (requestId !== playRequestIdRef.current) return;
-      setResolvingTrackId(null);
-      setIsPlaying(false);
-      flash(err?.message || 'Не удалось подготовить трек', 6500);
-    }
-  };
-
   const playTrack = (track: Track, queue?: Track[]) => {
     // First line of every switch: physically stop the old stream before any
     // network work can race with the new track.
     resetAudioElement();
+
+    if (audioErrorTimerRef.current !== null) {
+      window.clearTimeout(audioErrorTimerRef.current);
+      audioErrorTimerRef.current = null;
+    }
 
     playRequestIdRef.current += 1;
     const requestId = playRequestIdRef.current;
@@ -513,20 +470,12 @@ export function App() {
     const controller = new AbortController();
     playAbortRef.current = controller;
 
-    setResolvingTrackId(null);
-    // Warm the lyrics cache immediately, even while a catalog track is still
-    // being downloaded by yt-dlp in the background.
+    // Warm the lyrics cache immediately, even while yt-dlp is still resolving
+    // the stream in the background.
     prefetchLyrics(track);
 
-    // Prefetch the next track's stream in the background right away,
-    // regardless of whether this track is a catalog card or already resolved.
     queueRef.current = queue || queueRef.current;
     prefetchNextInQueue(track);
-
-    if (isUnresolvedCatalog(track)) {
-      void playCatalogTrack(track, queue, requestId, controller);
-      return;
-    }
     playResolvedTrack(track, queue, requestId);
   };
 
@@ -555,7 +504,41 @@ export function App() {
     const now = performance.now();
     if (now - lastTimeUpdateRef.current < 150) return;
     lastTimeUpdateRef.current = now;
-    setCurrentTime(audio.currentTime);
+    const time = audio.currentTime;
+    setCurrentTime(time);
+
+    const track = currentTrack;
+    if (!track) return;
+    const total = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : duration;
+    if (!total) return;
+    const nearEnd = time / total >= 0.75 || total - time <= 25;
+    if (!nearEnd || prefetchProgressGuardRef.current === track.id) return;
+
+    const list = queueRef.current;
+    const index = list.findIndex(item => item.id === track.id);
+    const upcoming = index >= 0 ? list[index + 1] : undefined;
+    if (!upcoming || upcoming.id === track.id || !isStreamTrack(upcoming)) return;
+
+    prefetchProgressGuardRef.current = track.id;
+    void prefetchStreamTrack(upcoming);
+  };
+
+  const handleAudioError = () => {
+    const audio = audioRef.current;
+    if (!audio || !currentTrack) return;
+    if (!audio.getAttribute('src')) return;
+    if (audio.error?.code === 1) return;
+
+    flash(`Не удалось воспроизвести «${currentTrack.title}»`, 5000);
+    setIsPlaying(false);
+    if (audioErrorTimerRef.current !== null) return;
+
+    const requestId = playRequestIdRef.current;
+    audioErrorTimerRef.current = window.setTimeout(() => {
+      audioErrorTimerRef.current = null;
+      if (requestId !== playRequestIdRef.current) return;
+      nextTrack();
+    }, 2500);
   };
 
   // Real duration becomes available only after metadata is loaded. Keep both
@@ -752,28 +735,27 @@ export function App() {
     }
     const key = track.id;
     if (savedCatalogIds[key]) return savedCatalogIds[key];
-    if (!isUnresolvedCatalog(track) && String(track.s3Key || '').startsWith('tracks/')) {
+    if (String(track.s3Key || '').startsWith('tracks/')) {
       setSavedCatalogIds(prev => ({ ...prev, [key]: track.id }));
       return track.id;
     }
 
     setSavingIds(prev => [...prev, key]);
     try {
-      const resolved = await resolveCatalogTrack(track);
-      const replace = (list: Track[]) => list.map(item => item.id === track.id ? resolved : item);
+      const saved = await saveStreamTrack(track);
+      const replace = (list: Track[]) => list.map(item => item.id === track.id ? saved : item);
       setCatalog(replace);
       setSearchResults(replace);
-      setTracks(prev => prev.some(item => item.id === resolved.id) ? replace(prev) : [...prev, resolved]);
-      setSavedCatalogIds(prev => ({ ...prev, [key]: resolved.id }));
+      setTracks(prev => prev.some(item => item.id === saved.id) ? replace(prev) : [...prev, saved]);
+      setSavedCatalogIds(prev => ({ ...prev, [key]: saved.id }));
       flash(`«${track.title}» сохранён в S3-облаке`, 4500);
       await fetchTracks();
-      return resolved.id;
+      return saved.id;
     } catch (err: any) {
       flash(err.message || 'Не удалось сохранить трек');
       return null;
     } finally {
       setSavingIds(prev => prev.filter(value => value !== key));
-      setResolvingTrackId(null);
     }
   };
 
@@ -857,7 +839,6 @@ export function App() {
     const isCurrent = currentTrack?.id === track.id;
     const isCatalog = track.source === 'catalog';
     const isSaving = savingIds.includes(track.id);
-    const isResolving = resolvingTrackId === track.id;
 
     return (
       <div
@@ -921,11 +902,9 @@ export function App() {
             className={`play-pill ${isCurrent && isPlaying ? 'is-playing' : ''}`}
             title={isCurrent && isPlaying ? 'Пауза' : 'Слушать'}
           >
-            {isResolving
-              ? <Loader2 size={16} className="spin" />
-              : isCurrent && isPlaying
-                ? <Pause size={16} className="fill-current" />
-                : <Play size={16} className="fill-current" />}
+            {isCurrent && isPlaying
+              ? <Pause size={16} className="fill-current" />
+              : <Play size={16} className="fill-current" />}
           </button>
         </div>
       </div>
@@ -986,6 +965,7 @@ export function App() {
         onLoadedMetadata={handleDurationLoaded}
         onDurationChange={handleDurationLoaded}
         onEnded={nextTrack}
+        onError={handleAudioError}
         onPlay={() => setIsPlaying(true)}
         onPause={() => setIsPlaying(false)}
       />
@@ -1190,7 +1170,6 @@ export function App() {
                 accent={accent}
                 accent2={accent2}
                 artwork={heroArtwork}
-                loadingTrackId={resolvingTrackId}
                 mood={mood}
                 onMood={setMood}
                 onStartWave={(moodId, genre) => { void startWave(moodId, genre); }}
@@ -1212,7 +1191,6 @@ export function App() {
                 activeGenre={activeGenre}
                 currentTrackId={currentTrack?.id}
                 isPlaying={isPlaying}
-                loadingTrackId={resolvingTrackId}
                 onPlay={(track) => playTrack(track, filteredCatalog)}
                 onGenre={handleGenre}
               />
