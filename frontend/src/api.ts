@@ -1,0 +1,325 @@
+import type { Track } from './types';
+
+// ---------------------------------------------------------------------------
+// Backend base URL + resilient API helpers
+//
+// On the desktop build the frontend is served by the Express backend, so a
+// relative "/api/..." URL is enough. In the Android APK the UI is bundled into
+// the WebView and the user can point it at any server from Settings.
+// ---------------------------------------------------------------------------
+
+let apiBase = '';
+
+export function normalizeBackendUrl(raw: string | null | undefined): string {
+  let value = String(raw || '').trim();
+  if (!value) return '';
+  if (!/^https?:\/\//i.test(value)) value = `http://${value}`;
+  value = value.replace(/\/+$/, '');
+  value = value.replace(/\/api$/i, '');
+  return value;
+}
+
+export function setApiBase(url: string | null | undefined): string {
+  apiBase = normalizeBackendUrl(url);
+  return apiBase;
+}
+
+export function getApiBase(): string {
+  return apiBase;
+}
+
+export function hasCustomBackend(): boolean {
+  return apiBase.length > 0;
+}
+
+export function apiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const suffix = path.startsWith('/') ? path : `/${path}`;
+  return `${apiBase}${suffix}`;
+}
+
+export function isNativeApp(): boolean {
+  const w = window as any;
+  if (w.Capacitor?.isNativePlatform) {
+    try {
+      return !!w.Capacitor.isNativePlatform();
+    } catch {
+      /* ignore */
+    }
+  }
+  return /capacitor/i.test(window.location.protocol) || /localhost/.test(window.location.hostname) && !/:\d{4,5}$/.test(window.location.host);
+}
+
+export async function apiFetch(
+  path: string,
+  init: RequestInit = {},
+  timeoutMs = 15000,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const external = init.signal;
+  const forwardAbort = () => controller.abort();
+  if (external) {
+    if (external.aborted) controller.abort();
+    else external.addEventListener('abort', forwardAbort, { once: true });
+  }
+  try {
+    return await fetch(apiUrl(path), { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+    external?.removeEventListener('abort', forwardAbort);
+  }
+}
+
+export async function probeBackend(url: string, timeoutMs = 6000): Promise<{ ok: boolean; message: string; tracks?: number }> {
+  const base = normalizeBackendUrl(url);
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(`${base}/api/catalog/trending?limit=1`, { signal: controller.signal });
+    if (!response.ok) return { ok: false, message: `Сервер ответил HTTP ${response.status}` };
+    const data = await response.json().catch(() => ({}));
+    const tracks = Array.isArray(data?.tracks) ? data.tracks.length : 0;
+    return {
+      ok: true,
+      message: tracks
+        ? `Сервер доступен · чарты и yt-dlp-кэш готовы`
+        : 'Сервер доступен, но чарты временно пусты',
+      tracks,
+    };
+  } catch (err: any) {
+    const message = err?.name === 'AbortError' ? 'Превышено время ожидания' : 'Нет соединения с сервером';
+    return { ok: false, message };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Offline-friendly cache (localStorage). Keeps the last known catalog/library
+// so the app remains usable without the home PC.
+// ---------------------------------------------------------------------------
+
+const CACHE_PREFIX = 'openmusic_cache:';
+const CACHE_MAX_ENTRIES = 80;
+
+function cacheStamp(raw: string | null): number {
+  try {
+    return Number(JSON.parse(raw || '')?.at) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Trim a localStorage namespace, dropping the oldest entries first (LRU). */
+function pruneNamespace(prefix: string, keep: number): void {
+  try {
+    const entries: Array<{ key: string; at: number }> = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith(prefix)) continue;
+      entries.push({ key, at: cacheStamp(localStorage.getItem(key)) });
+    }
+    if (entries.length <= keep) return;
+    entries.sort((a, b) => a.at - b.at);
+    for (const entry of entries.slice(0, entries.length - keep)) {
+      localStorage.removeItem(entry.key);
+    }
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+/**
+ * Bounded write into a localStorage namespace. On QuotaExceededError the
+ * oldest half of the namespace is evicted and the write is retried once.
+ */
+export function storeCachedItem(
+  key: string,
+  prefix: string,
+  payload: string,
+  maxEntries = CACHE_MAX_ENTRIES,
+): void {
+  try {
+    localStorage.setItem(key, payload);
+  } catch {
+    pruneNamespace(prefix, Math.floor(maxEntries / 2));
+    try {
+      localStorage.setItem(key, payload);
+    } catch {
+      return;
+    }
+  }
+  pruneNamespace(prefix, maxEntries);
+}
+
+export function cacheSet<T>(key: string, value: T): void {
+  storeCachedItem(
+    `${CACHE_PREFIX}${key}`,
+    CACHE_PREFIX,
+    JSON.stringify({ at: Date.now(), value }),
+  );
+}
+
+export function cacheGet<T>(key: string): { at: number; value: T } | null {
+  try {
+    const raw = localStorage.getItem(`${CACHE_PREFIX}${key}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || !('value' in parsed)) return null;
+    return { at: Number(parsed.at) || 0, value: parsed.value as T };
+  } catch {
+    return null;
+  }
+}
+
+export function cacheGetValue<T>(key: string): T | null {
+  return cacheGet<T>(key)?.value ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// Catalog: metadata only (iTunes / Deezer) + yt-dlp → S3 playback
+//
+// The home screen receives lightweight cards with cover art from the public
+// metadata APIs. Audio is prepared lazily on the first Play: the backend asks
+// yt-dlp for the matching stream, stores it in S3 and returns a normal track
+// that is served with HTTP Range (206) support.
+// ---------------------------------------------------------------------------
+
+export type CatalogSource = 'backend' | 'cache';
+
+async function requestCatalog(path: string, timeoutMs = 20000): Promise<Track[]> {
+  const response = await apiFetch(path, {}, timeoutMs);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(String(data?.error || `Каталог ответил HTTP ${response.status}`));
+  }
+  if (!Array.isArray(data?.tracks)) throw new Error('Некорректный ответ каталога');
+  return data.tracks as Track[];
+}
+
+export async function fetchCatalogTrending(limit = 40): Promise<Track[]> {
+  return requestCatalog(`/api/catalog/trending?limit=${Math.min(Math.max(limit, 1), 100)}`);
+}
+
+export async function fetchCatalogGenre(genre: string, limit = 50): Promise<Track[]> {
+  return requestCatalog(
+    `/api/catalog/genre/${encodeURIComponent(genre)}?limit=${Math.min(Math.max(limit, 1), 100)}`,
+  );
+}
+
+export async function searchCatalog(query: string, limit = 40): Promise<Track[]> {
+  return requestCatalog(
+    `/api/catalog/search?q=${encodeURIComponent(query)}&limit=${Math.min(Math.max(limit, 1), 100)}`,
+  );
+}
+
+/**
+ * Loads the live showcase. Always goes through the backend (the metadata
+ * providers are called server-side and can be cached/proxied there), then
+ * falls back to the last successful response for offline browsing.
+ */
+export async function loadCatalog(options: {
+  limit?: number;
+  genre?: string;
+  cacheKey?: string;
+} = {}): Promise<{ tracks: Track[]; source: CatalogSource; cachedAt?: number }> {
+  const limit = options.limit ?? 40;
+  const cacheKey = options.cacheKey || `catalog:${options.genre || 'trending'}:${limit}`;
+
+  try {
+    const tracks = options.genre
+      ? await fetchCatalogGenre(options.genre, limit)
+      : await fetchCatalogTrending(limit);
+    if (tracks.length) {
+      cacheSet(cacheKey, tracks);
+      return { tracks, source: 'backend' };
+    }
+  } catch (err) {
+    console.warn('Catalog request failed:', err);
+  }
+
+  const cached = cacheGet<Track[]>(cacheKey)
+    || cacheGet<Track[]>('catalog:trending:40')
+    || cacheGet<Track[]>('catalog:trending:50');
+  if (cached) return { tracks: cached.value, source: 'cache', cachedAt: cached.at };
+  return { tracks: [], source: 'cache' };
+}
+
+export async function searchCatalogCached(
+  query: string,
+  limit = 40
+): Promise<{ tracks: Track[]; source: CatalogSource }> {
+  const cacheKey = `search:${query.toLowerCase()}:${limit}`;
+  try {
+    const tracks = await searchCatalog(query, limit);
+    if (tracks.length) cacheSet(cacheKey, tracks);
+    return { tracks, source: 'backend' };
+  } catch (err) {
+    console.warn('Catalog search failed:', err);
+  }
+  const cached = cacheGet<Track[]>(cacheKey);
+  if (cached) return { tracks: cached.value, source: 'cache' };
+  return { tracks: [], source: 'cache' };
+}
+
+/** Resolves a metadata card into a real S3 track (downloads it on first play). */
+export async function resolveCatalogTrack(track: Track, signal?: AbortSignal): Promise<Track> {
+  const response = await apiFetch(
+    '/api/tracks/play-remote',
+    {
+      method: 'POST',
+      signal: signal ?? null,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: track.id,
+        externalId: track.externalId,
+        provider: track.provider,
+        title: track.title,
+        artist: track.artist,
+        album: track.album,
+        artwork: track.artwork,
+        duration: track.duration,
+        genre: track.genre,
+        externalUrl: track.externalUrl,
+      }),
+    },
+    150_000,
+  );
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data?.track) {
+    throw new Error(String(data?.error || 'Не удалось подготовить аудиопоток'));
+  }
+  return { ...(data.track as Track), resolved: true };
+}
+
+export function isCatalogTrack(track: Track): boolean {
+  return track.source === 'catalog';
+}
+
+/** Metadata card that has not been downloaded to S3 yet. */
+export function isUnresolvedCatalog(track: Track): boolean {
+  return track.source === 'catalog'
+    && !track.resolved
+    && !String(track.s3Key || '').startsWith('tracks/');
+}
+
+/** Range-capable S3 stream for a resolved track. */
+export function localStreamUrl(track: Track): string {
+  return apiUrl(`/api/tracks/${encodeURIComponent(track.id)}/stream`);
+}
+
+/** Cached cover stored in S3 next to the audio (resolved tracks only). */
+export function trackArtworkUrl(track: Track): string | null {
+  if (track.artworkKey) return apiUrl(`/api/catalog/artwork/${encodeURIComponent(track.id)}`);
+  return track.artwork || null;
+}
+
+export function shuffle<T>(items: T[]): T[] {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}

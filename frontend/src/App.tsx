@@ -1,0 +1,1627 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Cloud, Compass, Download, Heart, Home, Library, ListMusic, Loader2, LogIn, LogOut,
+  MoreHorizontal, Music, Pause, Play, Plus, Search, Settings, SkipBack, SkipForward,
+  Trash2, Upload as UploadIcon, Volume2, VolumeX, Waves, X, SlidersHorizontal, ChevronUp,
+} from 'lucide-react';
+import type { AppSettings, Playlist, Track, User } from './types';
+import { AuthModal } from './AuthModal';
+import { UploadModal } from './UploadModal';
+import { ImportModal } from './ImportModal';
+import { CreatePlaylistModal } from './CreatePlaylistModal';
+import { SettingsModal } from './SettingsModal';
+import { HomeView, CollectionsView, MOODS } from './components/HomeView';
+import { FullPlayer } from './components/FullPlayer';
+import { EqualizerModal } from './components/EqualizerModal';
+import { TrackSettingsModal } from './components/TrackSettingsModal';
+import {
+  DEFAULT_EQ, EqSettings, audioEngine, clearTrackEqFor, loadEqSettings, loadTrackEqFor,
+  saveEqSettings, saveTrackEqFor,
+} from './audio';
+import { prefetchLyrics } from './lyrics';
+import {
+  apiFetch, cacheGetValue, cacheSet, isNativeApp,
+  isUnresolvedCatalog, loadCatalog, localStreamUrl, resolveCatalogTrack,
+  searchCatalogCached, setApiBase, shuffle, trackArtworkUrl, type CatalogSource,
+} from './api';
+import {
+  applyThemeToDocument, resolveTheme, safeHex,
+} from './themes';
+
+const DEFAULT_SETTINGS: AppSettings = {
+  accentColor: '#FFCC00',
+  compactMode: false,
+  themeId: 'yandex',
+  customThemes: [],
+  backendUrl: '',
+  s3Endpoint: '',
+  s3Bucket: 'music-bucket',
+  s3Region: 'auto',
+  s3AccessKey: '',
+  s3SecretKey: '',
+  skipLocalS3: false,
+  smtpHost: '',
+  smtpPort: '587',
+  smtpUser: '',
+  smtpPass: '',
+  smtpFrom: '',
+  smtpSecure: false,
+  ytdlpProxy: '',
+};
+
+function loadStoredSettings(): AppSettings {
+  try {
+    const raw = localStorage.getItem('openmusic_settings');
+    if (!raw) return { ...DEFAULT_SETTINGS };
+    const parsed = JSON.parse(raw) || {};
+    return {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
+      themeId: typeof parsed.themeId === 'string' ? parsed.themeId : 'yandex',
+      customThemes: Array.isArray(parsed.customThemes) ? parsed.customThemes : [],
+      backendUrl: typeof parsed.backendUrl === 'string' ? parsed.backendUrl : '',
+      ytdlpProxy: typeof parsed.ytdlpProxy === 'string' ? parsed.ytdlpProxy : '',
+      compactMode: !!parsed.compactMode,
+    };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+function loadStringArray(key: string): string[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(key) || '[]');
+    return Array.isArray(raw) ? raw.filter((item) => typeof item === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistArray(key: string, values: string[]): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(values));
+  } catch {
+    /* ignore */
+  }
+}
+
+export function App() {
+  // ---- UI state ----
+  const [currentTab, setCurrentTab] = useState<'home' | 'search' | 'playlists' | 'catalog'>('home');
+  const [tracks, setTracks] = useState<Track[]>([]);
+  const [playlists, setPlaylists] = useState<Playlist[]>([]);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [catalog, setCatalog] = useState<Track[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogSource, setCatalogSource] = useState<CatalogSource>('backend');
+  const [activeGenre, setActiveGenre] = useState('');
+  const [searchResults, setSearchResults] = useState<Track[]>([]);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [catalogStatus, setCatalogStatus] = useState('');
+  const [savedCatalogIds, setSavedCatalogIds] = useState<Record<string, string>>({});
+  const [savingIds, setSavingIds] = useState<string[]>([]);
+  const [resolvingTrackId, setResolvingTrackId] = useState<string | null>(null);
+  const [mood, setMood] = useState('energetic');
+
+  // ---- User & Modals ----
+  const [user, setUser] = useState<User | null>(null);
+  const [token, setToken] = useState<string | null>(null);
+  const [isAuthOpen, setIsAuthOpen] = useState(false);
+  const [isUploadOpen, setIsUploadOpen] = useState(false);
+  const [isImportOpen, setIsImportOpen] = useState(false);
+  const [isCreatePlaylistOpen, setIsCreatePlaylistOpen] = useState(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+  const [isFullPlayerOpen, setIsFullPlayerOpen] = useState(false);
+  const [isEqOpen, setIsEqOpen] = useState(false);
+  const [trackSettingsTrack, setTrackSettingsTrack] = useState<Track | null>(null);
+  const [activePlaylist, setActivePlaylist] = useState<Playlist | null>(null);
+
+  // ---- Settings / themes ----
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
+  const activeTheme = resolveTheme(settings.themeId, settings.customThemes);
+  const accent = safeHex(activeTheme.colors.accent, '#FFCC00');
+  const accent2 = safeHex(activeTheme.colors.accent2, '#FF7A00');
+
+  // ---- Player State ----
+  const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
+  const heroArtwork = currentTrack ? trackArtworkUrl(currentTrack) : null;
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [volume, setVolume] = useState(1);
+  const [isMuted, setIsMuted] = useState(false);
+  const [analyser, setAnalyser] = useState<AnalyserNode | null>(null);
+  const [eqSettings, setEqSettings] = useState<EqSettings>(() => loadEqSettings());
+  const [likes, setLikes] = useState<string[]>(() => loadStringArray('openmusic_likes'));
+  const [dislikes, setDislikes] = useState<string[]>(() => loadStringArray('openmusic_dislikes'));
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const durationSavedRef = useRef<Set<string>>(new Set());
+  const queueRef = useRef<Track[]>([]);
+  const playRequestIdRef = useRef(0);
+  const playAbortRef = useRef<AbortController | null>(null);
+  const prefetchedStreamsRef = useRef<Set<string>>(new Set());
+  const prefetchedResolutionsRef = useRef<Set<string>>(new Set());
+  const eqRef = useRef<EqSettings>(eqSettings);
+  const statusTimerRef = useRef<number | null>(null);
+  const footerTouchRef = useRef<{ y: number; time: number } | null>(null);
+
+  const flash = (text: string, timeout = 4200) => {
+    setCatalogStatus(text);
+    if (statusTimerRef.current) window.clearTimeout(statusTimerRef.current);
+    statusTimerRef.current = window.setTimeout(() => setCatalogStatus(''), timeout);
+  };
+
+  // ---- Load session + settings ----
+  useEffect(() => {
+    const savedToken = localStorage.getItem('token');
+    const savedUser = localStorage.getItem('user');
+    if (savedToken && savedUser) {
+      setToken(savedToken);
+      try { setUser(JSON.parse(savedUser)); } catch { /* ignore */ }
+    }
+
+    const initialSettings = loadStoredSettings();
+    settingsRef.current = initialSettings;
+    setSettings(initialSettings);
+    setApiBase(initialSettings.backendUrl);
+    applyThemeToDocument(
+      resolveTheme(initialSettings.themeId, initialSettings.customThemes),
+      initialSettings.compactMode,
+    );
+
+    const eq = loadEqSettings();
+    eqRef.current = eq;
+    setEqSettings(eq);
+    audioEngine.apply(eq);
+
+    // Backend config is authoritative for S3/SMTP; design stays local for instant theme.
+    if (!isNativeApp() || initialSettings.backendUrl) {
+      void apiFetch('/api/settings', {}, 5000)
+        .then((res) => res.ok ? res.json() : Promise.reject())
+        .then((remote: Partial<AppSettings>) => {
+          const current = settingsRef.current;
+          const merged: AppSettings = {
+            ...current,
+            ...remote,
+            accentColor: current.accentColor,
+            compactMode: current.compactMode,
+            themeId: current.themeId,
+            customThemes: current.customThemes,
+            backendUrl: current.backendUrl,
+          };
+          settingsRef.current = merged;
+          setSettings(merged);
+        })
+        .catch(() => {});
+    }
+
+    const storedVolume = localStorage.getItem('openmusic_volume');
+    const parsedVolume = storedVolume === null ? 1 : Number(storedVolume);
+    const initialVolume = Number.isFinite(parsedVolume) && parsedVolume >= 0 && parsedVolume <= 1
+      ? parsedVolume
+      : 1;
+    setVolume(initialVolume);
+    setIsMuted(initialVolume === 0);
+    if (audioRef.current) audioRef.current.volume = initialVolume;
+
+    void fetchTracks();
+    void fetchPlaylists();
+    void fetchCatalog('');
+
+    return () => {
+      if (statusTimerRef.current) window.clearTimeout(statusTimerRef.current);
+    };
+  }, []);
+
+  // Keep CSS variables in sync whenever the selected theme changes.
+  useEffect(() => {
+    applyThemeToDocument(
+      resolveTheme(settings.themeId, settings.customThemes),
+      settings.compactMode,
+    );
+  }, [settings.themeId, settings.customThemes, settings.compactMode]);
+
+  useEffect(() => {
+    if (audioRef.current) {
+      audioRef.current.volume = volume;
+      audioRef.current.muted = isMuted;
+    }
+  }, [volume, isMuted]);
+
+  // Instant, synchronous client-side theme update — no network request.
+  const applyDesign = (design: Partial<AppSettings>) => {
+    const updated: AppSettings = { ...settingsRef.current, ...design };
+    const theme = resolveTheme(updated.themeId, updated.customThemes);
+    updated.accentColor = safeHex(theme.colors.accent, '#FFCC00');
+    settingsRef.current = updated;
+    setSettings(updated);
+
+    // Paint first: a theme must apply even if localStorage is full (large
+    // background images can exceed the quota).
+    applyThemeToDocument(theme, updated.compactMode);
+    try {
+      localStorage.setItem('openmusic_settings', JSON.stringify(updated));
+    } catch {
+      flash('Тема применена, но не сохранилась: не хватает места в хранилище', 6000);
+    }
+
+    if (design.backendUrl !== undefined) {
+      const base = setApiBase(updated.backendUrl);
+      void fetchTracks();
+      void fetchPlaylists();
+      void fetchCatalog('');
+      flash(base ? `Сервер: ${base}` : 'Сервер: адрес по умолчанию');
+    }
+  };
+
+  const saveSettings = (next: Partial<AppSettings>) => applyDesign(next);
+
+  // ---- API helpers ----
+  const fetchTracks = async () => {
+    try {
+      const res = await apiFetch('/api/tracks');
+      const data = await res.json();
+      if (res.ok && Array.isArray(data)) {
+        setTracks(data);
+        cacheSet('library', data);
+      }
+    } catch (err) {
+      const cached = cacheGetValue<Track[]>('library');
+      if (cached) setTracks(cached);
+      console.warn('Failed to fetch tracks:', err);
+    }
+  };
+
+  const fetchPlaylists = async () => {
+    try {
+      const res = await apiFetch('/api/playlists');
+      const data = await res.json();
+      if (res.ok && Array.isArray(data)) {
+        setPlaylists(data);
+        cacheSet('playlists', data);
+      }
+    } catch (err) {
+      const cached = cacheGetValue<Playlist[]>('playlists');
+      if (cached) setPlaylists(cached);
+      console.warn('Failed to fetch playlists:', err);
+    }
+  };
+
+  const fetchCatalog = async (genre = '', limit = 40): Promise<Track[]> => {
+    setCatalogLoading(true);
+    try {
+      const result = await loadCatalog({
+        limit,
+        genre: genre || undefined,
+        cacheKey: `catalog:${genre || 'trending'}:${limit}`,
+      });
+      setCatalog(result.tracks);
+      setCatalogSource(result.source);
+      if (result.source === 'cache' && result.tracks.length) {
+        flash('Нет сети — показываем офлайн-кэш каталога', 5000);
+      }
+      return result.tracks;
+    } finally {
+      setCatalogLoading(false);
+    }
+  };
+
+  // Search across the live metadata catalog from the Search/Collections tab.
+  useEffect(() => {
+    const query = searchQuery.trim();
+    if (currentTab !== 'search' || query.length < 2) {
+      setSearchResults([]);
+      setSearchLoading(false);
+      return;
+    }
+
+    const timer = window.setTimeout(async () => {
+      setSearchLoading(true);
+      try {
+        const result = await searchCatalogCached(query, 40);
+        setSearchResults(result.tracks);
+        if (result.source === 'cache') flash('Результаты поиска из офлайн-кэша');
+      } catch (err) {
+        console.error('Catalog search failed:', err);
+      } finally {
+        setSearchLoading(false);
+      }
+    }, 420);
+
+    return () => window.clearTimeout(timer);
+  }, [currentTab, searchQuery]);
+
+  const handleLogout = () => {
+    localStorage.removeItem('token');
+    localStorage.removeItem('user');
+    setToken(null);
+    setUser(null);
+  };
+
+  const streamUrlFor = (track: Track): string => localStreamUrl(track);
+
+  /** Hard-stop the element so a late response can never be heard over a new track. */
+  const resetAudioElement = () => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    try {
+      audio.pause();
+    } catch {
+      /* ignore */
+    }
+    try {
+      audio.removeAttribute('src');
+      audio.load();
+      audio.currentTime = 0;
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const prefetchStream = (track?: Track | null) => {
+    if (!track || isUnresolvedCatalog(track)) return;
+    const url = streamUrlFor(track);
+    if (!url || prefetchedStreamsRef.current.has(url)) return;
+    prefetchedStreamsRef.current.add(url);
+    // Fill the HTTP cache with the first chunk of the next track. The audio
+    // element reuses it through the normal Range request, so the gap between
+    // songs stays short without downloading a whole file twice.
+    void fetch(url, {
+      headers: { Range: 'bytes=0-262143' },
+      cache: 'force-cache',
+    }).catch(() => {
+      prefetchedStreamsRef.current.delete(url);
+    });
+  };
+
+  const prefetchNextInQueue = (track: Track, queue?: Track[]) => {
+    const list = queueRef.current.length ? queueRef.current : (queue || []);
+    if (!list.length) return;
+    const index = list.findIndex((item) => item.id === track.id);
+    const upcoming = index >= 0 ? list[index + 1] : list[0];
+    if (!upcoming || upcoming.id === track.id) return;
+
+    if (isUnresolvedCatalog(upcoming)) {
+      // Warm the backend/yt-dlp cache for the next card. The resolve is
+      // idempotent (backend `inflight` map), so pressing Next stays instant.
+      if (prefetchedResolutionsRef.current.has(upcoming.id)) return;
+      prefetchedResolutionsRef.current.add(upcoming.id);
+      void resolveCatalogTrack(upcoming).catch(() => {
+        prefetchedResolutionsRef.current.delete(upcoming.id);
+      });
+      return;
+    }
+    prefetchStream(upcoming);
+  };
+
+  const ensureAudioGraph = () => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    try {
+      if (!audioEngine.available) {
+        const ok = audioEngine.connect(audio);
+        if (ok) {
+          audioEngine.apply(eqRef.current);
+          setAnalyser(audioEngine.getAnalyser());
+        }
+      } else {
+        audioEngine.apply(eqRef.current);
+        void audioEngine.resume();
+      }
+    } catch (err) {
+      console.warn('Audio graph init failed:', err);
+    }
+  };
+
+  // ---- Play a track that already lives in S3 ----
+  const playResolvedTrack = (track: Track, queue?: Track[], requestId?: number) => {
+    if (requestId !== undefined && requestId !== playRequestIdRef.current) return;
+    const audio = audioRef.current;
+    if (queue) queueRef.current = queue;
+    setCurrentTrack(track);
+    setIsPlaying(true);
+    setCurrentTime(0);
+    setDuration(track.duration && track.duration > 0 ? track.duration : 0);
+
+    if (!audio) return;
+    ensureAudioGraph();
+    // A personal track EQ wins over the global profile. The lookup is async-
+    // cheap (localStorage) and is re-applied every time the song starts.
+    const personalEq = loadTrackEqFor(track);
+    audioEngine.apply(personalEq || eqRef.current);
+    audio.crossOrigin = 'anonymous';
+    audio.src = streamUrlFor(track);
+    audio.load();
+    audio.play().catch((err) => {
+      if (requestId !== undefined && requestId !== playRequestIdRef.current) return;
+      console.error('Playback error:', err);
+      // A cold start can lose the transient user activation while yt-dlp is
+      // still working. Retry as soon as the media can play, then let the
+      // explicit Play button (a fresh gesture) finish the job.
+      const retry = () => {
+        if (requestId !== undefined && requestId !== playRequestIdRef.current) return;
+        audio.play().catch(() => {
+          setIsPlaying(false);
+          flash('Нажмите Play ещё раз, чтобы начать воспроизведение', 4500);
+        });
+      };
+      audio.addEventListener('canplay', retry, { once: true });
+    });
+
+    prefetchNextInQueue(track, queue);
+    prefetchLyrics(track);
+  };
+
+  /**
+   * Catalog cards only carry metadata. On the first play the backend searches
+   * yt-dlp, stores the audio in S3 and returns a normal track, which is then
+   * streamed with Range support. Subsequent plays are instant and cached.
+   */
+  const playCatalogTrack = async (
+    track: Track,
+    queue: Track[] | undefined,
+    requestId: number,
+    controller: AbortController,
+  ) => {
+    if (requestId !== playRequestIdRef.current) return;
+    if (queue) queueRef.current = queue;
+    setCurrentTrack(track);
+    setIsPlaying(false);
+    setResolvingTrackId(track.id);
+    flash(`Готовим «${track.title}» · yt-dlp → S3…`, 5000);
+
+    try {
+      const resolved = await resolveCatalogTrack(track, controller.signal);
+      // Ignore a stale response completely: it must not touch the queue,
+      // current track or audio element of the track the user picked later.
+      if (requestId !== playRequestIdRef.current || controller.signal.aborted) return;
+
+      const replace = (list: Track[]) => list.map((item) => item.id === track.id ? resolved : item);
+
+      setCatalog(replace);
+      setSearchResults(replace);
+      queueRef.current = replace(queueRef.current.length ? queueRef.current : (queue || []));
+      setTracks((prev) => prev.some((item) => item.id === resolved.id) ? replace(prev) : [...prev, resolved]);
+
+      setResolvingTrackId(null);
+      playResolvedTrack(resolved, queueRef.current, requestId);
+      flash(
+        resolved.preview
+          ? `«${resolved.title}» · играет 30-секундное превью из S3`
+          : `«${resolved.title}» сохранён в S3 и играет`,
+        4200,
+      );
+    } catch (err: any) {
+      if (requestId !== playRequestIdRef.current) return;
+      setResolvingTrackId(null);
+      setIsPlaying(false);
+      flash(err?.message || 'Не удалось подготовить трек', 6500);
+    }
+  };
+
+  const playTrack = (track: Track, queue?: Track[]) => {
+    // First line of every switch: physically stop the old stream before any
+    // network work can race with the new track.
+    resetAudioElement();
+
+    playRequestIdRef.current += 1;
+    const requestId = playRequestIdRef.current;
+    playAbortRef.current?.abort();
+    const controller = new AbortController();
+    playAbortRef.current = controller;
+
+    setResolvingTrackId(null);
+    // Warm the lyrics cache immediately, even while a catalog track is still
+    // being downloaded by yt-dlp in the background.
+    prefetchLyrics(track);
+
+    // Prefetch the next track's stream in the background right away,
+    // regardless of whether this track is a catalog card or already resolved.
+    queueRef.current = queue || queueRef.current;
+    prefetchNextInQueue(track);
+
+    if (isUnresolvedCatalog(track)) {
+      void playCatalogTrack(track, queue, requestId, controller);
+      return;
+    }
+    playResolvedTrack(track, queue, requestId);
+  };
+
+  const togglePlay = () => {
+    if (!currentTrack) {
+      const list = catalog.length ? catalog : tracks;
+      if (list.length > 0) playTrack(list[0], list);
+      return;
+    }
+    if (isPlaying) {
+      audioRef.current?.pause();
+      setIsPlaying(false);
+    } else {
+      ensureAudioGraph();
+      audioRef.current?.play().catch(() => setIsPlaying(false));
+      setIsPlaying(true);
+    }
+  };
+
+  // Throttle progress updates to ~6.7 Hz: `timeupdate` fires far more often
+  // than the UI can meaningfully show and re-renders the whole page each time.
+  const lastTimeUpdateRef = useRef(0);
+  const handleTimeUpdate = () => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    const now = performance.now();
+    if (now - lastTimeUpdateRef.current < 150) return;
+    lastTimeUpdateRef.current = now;
+    setCurrentTime(audio.currentTime);
+  };
+
+  // Real duration becomes available only after metadata is loaded. Keep both
+  // the player and the track list in sync, and persist it for imported files.
+  const handleDurationLoaded = () => {
+    const audio = audioRef.current;
+    if (!audio || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
+
+    const realDuration = Math.round(audio.duration);
+    setDuration(realDuration);
+
+    const trackId = currentTrack?.id;
+    if (!trackId) return;
+
+    const patchDuration = (list: Track[]) =>
+      list.map(t => t.id === trackId ? { ...t, duration: realDuration } : t);
+
+    setCurrentTrack(prev => prev?.id === trackId ? { ...prev, duration: realDuration } : prev);
+    setTracks(patchDuration);
+    setCatalog(patchDuration);
+    setSearchResults(patchDuration);
+
+    const isPersistedFile = String(currentTrack?.s3Key || '').startsWith('tracks/');
+    const isOwnTrack = currentTrack?.userId === 'system'
+      || currentTrack?.userId === user?.id
+      || currentTrack?.source === 'catalog';
+    if (!token || !isPersistedFile || !isOwnTrack || durationSavedRef.current.has(trackId)) return;
+
+    durationSavedRef.current.add(trackId);
+    void apiFetch(`/api/tracks/${encodeURIComponent(trackId)}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ duration: realDuration }),
+    }).catch(() => {
+      durationSavedRef.current.delete(trackId);
+    });
+  };
+
+  const seekTo = (time: number) => {
+    setCurrentTime(time);
+    if (audioRef.current) audioRef.current.currentTime = time;
+  };
+
+  const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
+    seekTo(parseFloat(e.target.value));
+  };
+
+  const setVolumeValue = (vol: number) => {
+    setVolume(vol);
+    setIsMuted(vol === 0);
+    localStorage.setItem('openmusic_volume', String(vol));
+    if (audioRef.current) {
+      audioRef.current.volume = vol;
+      audioRef.current.muted = vol === 0;
+    }
+  };
+
+  const handleVolumeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    setVolumeValue(parseFloat(e.target.value));
+  };
+
+  const getQueue = (): Track[] => {
+    if (activePlaylist) return tracks.filter(t => activePlaylist.trackIds.includes(t.id));
+    if (currentTrack && currentTrack.source === 'catalog' && catalog.length) return catalog;
+    if (currentTab === 'search') {
+      const local = tracks.filter(t => t.title.toLowerCase().includes(searchQuery.toLowerCase()));
+      return [...local, ...searchResults];
+    }
+    if (currentTab === 'catalog') return catalog;
+    return tracks;
+  };
+
+  const nextTrack = () => {
+    if (!currentTrack) return;
+    const list = queueRef.current.length ? queueRef.current : getQueue();
+    if (!list.length) return;
+    const currentIndex = list.findIndex(t => t.id === currentTrack.id);
+    const next = currentIndex !== -1 && currentIndex < list.length - 1
+      ? list[currentIndex + 1]
+      : list[0];
+    playTrack(next, list);
+  };
+
+  const prevTrack = () => {
+    if (!currentTrack) return;
+    const list = queueRef.current.length ? queueRef.current : getQueue();
+    if (!list.length) return;
+    const currentIndex = list.findIndex(t => t.id === currentTrack.id);
+    const prev = currentIndex > 0 ? list[currentIndex - 1] : list[list.length - 1];
+    playTrack(prev, list);
+  };
+
+  const toggleTrackLike = (track: Track) => {
+    const liked = likes.includes(track.id);
+    const next = liked ? likes.filter(id => id !== track.id) : [...likes, track.id];
+    setLikes(next);
+    persistArray('openmusic_likes', next);
+    flash(liked ? 'Убрано из любимых' : `«${track.title}» в любимых`, 2200);
+  };
+
+  const dislikeTrackById = (track: Track) => {
+    const next = dislikes.includes(track.id) ? dislikes : [...dislikes, track.id];
+    setDislikes(next);
+    persistArray('openmusic_dislikes', next);
+    flash(`«${track.title}» больше не попадётся в волне`, 2400);
+    if (currentTrack?.id === track.id) nextTrack();
+  };
+
+  const toggleLike = () => {
+    if (currentTrack) toggleTrackLike(currentTrack);
+  };
+
+  const dislikeTrack = () => {
+    if (currentTrack) dislikeTrackById(currentTrack);
+  };
+
+  const toggleMute = () => {
+    const next = !isMuted;
+    setIsMuted(next);
+    if (audioRef.current) audioRef.current.muted = next;
+  };
+
+  const updateEq = (next: EqSettings) => {
+    setEqSettings(next);
+    eqRef.current = next;
+    saveEqSettings(next);
+    // Keep the active personal profile untouched; only the global fallback changes.
+    const personal = currentTrack ? loadTrackEqFor(currentTrack) : null;
+    audioEngine.apply(personal || next);
+  };
+
+  const applyTrackEq = (track: Track, settings: EqSettings | null) => {
+    if (settings) {
+      saveTrackEqFor(track, settings);
+      if (currentTrack?.id === track.id) audioEngine.apply(settings);
+      return;
+    }
+    clearTrackEqFor(track);
+    if (currentTrack?.id === track.id) audioEngine.apply(eqRef.current);
+  };
+
+  const openTrackSettings = (track: Track) => setTrackSettingsTrack(track);
+
+  const startWave = async (moodId?: string, genre?: string) => {
+    const selected = moodId || mood;
+    if (selected) setMood(selected);
+    let pool = catalog;
+    if (genre) {
+      setActiveGenre(genre);
+      pool = await fetchCatalog(genre, 50);
+    } else if (!pool.length) {
+      pool = await fetchCatalog('', 50);
+    }
+    const filtered = pool.filter((track) => !dislikes.includes(track.id));
+    const queue = shuffle(filtered.length ? filtered : pool);
+    if (!queue.length) {
+      flash('Не удалось собрать волну — проверьте подключение или адрес сервера', 5000);
+      return;
+    }
+    playTrack(queue[0], queue);
+    const moodLabel = MOODS.find(item => item.id === selected)?.label || genre || 'Моя волна';
+    flash(`Волна запущена · ${moodLabel}`, 3200);
+  };
+
+  const handleGenre = (genre: string) => {
+    setActiveGenre(genre);
+    void fetchCatalog(genre, 50);
+    if (!genre) setMood('energetic');
+  };
+
+  const deletePlaylist = async (id: string) => {
+    if (!token) return;
+    try {
+      const res = await apiFetch(`/api/playlists/${id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        void fetchPlaylists();
+        if (activePlaylist?.id === id) setActivePlaylist(null);
+      }
+    } catch (err) {
+      console.error('Failed to delete playlist:', err);
+    }
+  };
+
+  const saveCatalogTrack = async (track: Track): Promise<string | null> => {
+    if (!token) {
+      setIsAuthOpen(true);
+      return null;
+    }
+    const key = track.id;
+    if (savedCatalogIds[key]) return savedCatalogIds[key];
+    if (!isUnresolvedCatalog(track) && String(track.s3Key || '').startsWith('tracks/')) {
+      setSavedCatalogIds(prev => ({ ...prev, [key]: track.id }));
+      return track.id;
+    }
+
+    setSavingIds(prev => [...prev, key]);
+    try {
+      const resolved = await resolveCatalogTrack(track);
+      const replace = (list: Track[]) => list.map(item => item.id === track.id ? resolved : item);
+      setCatalog(replace);
+      setSearchResults(replace);
+      setTracks(prev => prev.some(item => item.id === resolved.id) ? replace(prev) : [...prev, resolved]);
+      setSavedCatalogIds(prev => ({ ...prev, [key]: resolved.id }));
+      flash(`«${track.title}» сохранён в S3-облаке`, 4500);
+      await fetchTracks();
+      return resolved.id;
+    } catch (err: any) {
+      flash(err.message || 'Не удалось сохранить трек');
+      return null;
+    } finally {
+      setSavingIds(prev => prev.filter(value => value !== key));
+      setResolvingTrackId(null);
+    }
+  };
+
+  const addCatalogToPlaylist = async (track: Track) => {
+    const localId = await saveCatalogTrack(track);
+    if (!localId) return;
+
+    try {
+      const mine = playlists.find(pl => pl.userId === user?.id);
+      if (mine) {
+        const trackIds = Array.from(new Set([...mine.trackIds, localId]));
+        const res = await apiFetch(`/api/playlists/${mine.id}`, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ trackIds }),
+        });
+        if (!res.ok) throw new Error('Не удалось обновить плейлист');
+        flash(`«${track.title}» добавлен в плейлист «${mine.title}»`);
+      } else {
+        const res = await apiFetch('/api/playlists', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ title: 'OpenMusic Mix', trackIds: [localId] }),
+        });
+        if (!res.ok) throw new Error('Не удалось создать плейлист');
+        flash(`«${track.title}» добавлен в новый плейлист «OpenMusic Mix»`);
+      }
+      await fetchPlaylists();
+    } catch (err: any) {
+      flash(err.message || 'Не удалось добавить трек в плейлист');
+    }
+  };
+
+  const filteredTracks = tracks.filter(t =>
+    t.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
+    t.artist.toLowerCase().includes(searchQuery.toLowerCase())
+  );
+
+  const displayTracks = activePlaylist
+    ? tracks.filter(t => activePlaylist.trackIds.includes(t.id))
+    : filteredTracks;
+
+  const catalogQuery = searchQuery.trim().toLowerCase();
+  const filteredCatalog = catalog.filter(t =>
+    !catalogQuery ||
+    t.title.toLowerCase().includes(catalogQuery) ||
+    t.artist.toLowerCase().includes(catalogQuery) ||
+    String(t.genre || '').toLowerCase().includes(catalogQuery)
+  );
+
+  const displayList = currentTab === 'catalog'
+    ? filteredCatalog
+    : currentTab === 'search'
+      ? [
+          ...filteredTracks,
+          ...searchResults.filter(remote => !filteredTracks.some(local => local.id === remote.id)),
+        ]
+      : displayTracks;
+
+  const formatTime = (secs: number) => {
+    if (!isFinite(secs) || secs < 0) return '0:00';
+    const mins = Math.floor(secs / 60);
+    const remainingSecs = Math.floor(secs % 60);
+    return `${mins}:${remainingSecs < 10 ? '0' : ''}${remainingSecs}`;
+  };
+
+  const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
+  const volumePct = isMuted ? 0 : volume * 100;
+  const isLiked = !!currentTrack && likes.includes(currentTrack.id);
+
+  const rangeFill = (pct: number) =>
+    `linear-gradient(90deg, var(--accent) 0%, var(--accent-2) ${pct}%, rgba(255,255,255,0.14) ${pct}%, rgba(255,255,255,0.14) 100%)`;
+
+  const renderTrackRow = (track: Track, index: number, showCatalogActions = false) => {
+    const isCurrent = currentTrack?.id === track.id;
+    const isCatalog = track.source === 'catalog';
+    const isSaving = savingIds.includes(track.id);
+    const isResolving = resolvingTrackId === track.id;
+
+    return (
+      <div
+        key={track.id}
+        onClick={() => playTrack(track)}
+        className={`track-row ${isCurrent ? 'is-active' : ''}`}
+      >
+        <div className="track-main">
+          <div className="track-index">
+            {isCurrent && isPlaying ? (
+              <div className="eq">
+                <span />
+                <span />
+                <span />
+              </div>
+            ) : (
+              String(index + 1).padStart(2, '0')
+            )}
+          </div>
+          <div className="track-cover-mini">
+            {track.artwork ? <img src={track.artwork} alt="" loading="lazy" /> : <Music size={16} />}
+          </div>
+          <div className="track-info">
+            <div className="track-title">
+              {track.title}
+              {isCatalog && (
+                <span className="catalog-hint">
+                  {' · '}{track.provider === 'deezer' ? 'Deezer' : 'iTunes'}
+                  {track.preview ? ' · превью' : ''}
+                </span>
+              )}
+            </div>
+            <div className="track-artist">{track.artist}</div>
+          </div>
+        </div>
+
+        <div className="track-actions">
+          <span className="track-duration">{formatTime(track.duration || 0)}</span>
+          {showCatalogActions && isCatalog && (
+            <>
+              <button
+                onClick={(e) => { e.stopPropagation(); void saveCatalogTrack(track); }}
+                className="track-action"
+                disabled={isSaving || !!savedCatalogIds[track.id]}
+                title="Сохранить аудио в S3-облако"
+              >
+                {isSaving ? <Loader2 size={15} className="spin" /> : <Download size={15} />}
+              </button>
+              <button
+                onClick={(e) => { e.stopPropagation(); void addCatalogToPlaylist(track); }}
+                className="track-action"
+                disabled={isSaving}
+                title="Добавить в плейлист"
+              >
+                <Plus size={16} />
+              </button>
+            </>
+          )}
+          <button
+            onClick={(e) => { e.stopPropagation(); playTrack(track); }}
+            className={`play-pill ${isCurrent && isPlaying ? 'is-playing' : ''}`}
+            title={isCurrent && isPlaying ? 'Пауза' : 'Слушать'}
+          >
+            {isResolving
+              ? <Loader2 size={16} className="spin" />
+              : isCurrent && isPlaying
+                ? <Pause size={16} className="fill-current" />
+                : <Play size={16} className="fill-current" />}
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const pageTitle = activePlaylist
+    ? activePlaylist.title
+    : currentTab === 'search'
+      ? 'Поиск'
+      : currentTab === 'catalog'
+        ? 'Подборки'
+        : currentTab === 'playlists'
+          ? 'Медиатека'
+          : 'Главная';
+  const pageSub = activePlaylist
+    ? `${activePlaylist.trackIds.length} треков в коллекции`
+    : currentTab === 'playlists'
+      ? 'Плейлисты и любимые коллекции'
+      : currentTab === 'catalog'
+        ? 'Чарты, жанры и умный кэш в S3'
+        : currentTab === 'search'
+          ? 'Поиск по библиотеке и открытому каталогу'
+          : 'Моя волна · живой звук · S3 хранилище';
+
+  const navTo = (tab: 'home' | 'search' | 'playlists' | 'catalog') => {
+    setCurrentTab(tab);
+    setActivePlaylist(null);
+    setIsMobileMenuOpen(false);
+    if (tab === 'catalog' && !catalog.length) void fetchCatalog(activeGenre, 50);
+  };
+
+  /** Artist/wave quick picks: search the Russian storefront and show results. */
+  const openArtist = (query: string) => {
+    setSearchQuery(query);
+    navTo('search');
+  };
+
+  return (
+    <div className={`app ${settings.compactMode ? 'compact-mode' : ''}`}>
+      {/* Theme background (custom image / GIF) + ambient aurora */}
+      <div className="theme-backdrop" aria-hidden="true" />
+      <div className="theme-dim" aria-hidden="true" />
+      <div className="aurora" aria-hidden="true">
+        <span className="b1" />
+        <span className="b2" />
+        <span className="b3" />
+        <span className="b4" />
+      </div>
+
+      {/* Hidden Audio element */}
+      <audio
+        ref={audioRef}
+        crossOrigin="anonymous"
+        preload="metadata"
+        playsInline
+        onTimeUpdate={handleTimeUpdate}
+        onLoadedMetadata={handleDurationLoaded}
+        onDurationChange={handleDurationLoaded}
+        onEnded={nextTrack}
+        onPlay={() => setIsPlaying(true)}
+        onPause={() => setIsPlaying(false)}
+      />
+
+      <div className="app-shell">
+        {/* Sidebar (desktop) */}
+        <aside className="sidebar glass">
+          <div className="brand">
+            <div className="brand-mark">
+              <Music size={22} strokeWidth={2.4} />
+            </div>
+            <div>
+              <div className="brand-name">OpenMusic</div>
+              <div className="brand-tag">Open Sound</div>
+            </div>
+          </div>
+
+          <nav className="nav">
+            <button
+              onClick={() => navTo('home')}
+              className={`nav-item ${currentTab === 'home' && !activePlaylist ? 'active' : ''}`}
+            >
+              <Waves size={18} />
+              <span>Главная · Волна</span>
+            </button>
+            <button
+              onClick={() => navTo('search')}
+              className={`nav-item ${currentTab === 'search' && !activePlaylist ? 'active' : ''}`}
+            >
+              <Search size={18} />
+              <span>Поиск</span>
+            </button>
+            <button
+              onClick={() => navTo('playlists')}
+              className={`nav-item ${currentTab === 'playlists' ? 'active' : ''}`}
+            >
+              <Library size={18} />
+              <span>Медиатека</span>
+            </button>
+            <button
+              onClick={() => navTo('catalog')}
+              className={`nav-item ${currentTab === 'catalog' ? 'active' : ''}`}
+            >
+              <Compass size={18} />
+              <span>Подборки · Подкасты</span>
+            </button>
+          </nav>
+
+          <div className="sidebar-divider" />
+
+          <div className="playlists-block">
+            <div className="playlists-head">
+              <span className="eyebrow">Мои плейлисты</span>
+              {token && (
+                <button
+                  onClick={() => setIsCreatePlaylistOpen(true)}
+                  className="mini-add"
+                  title="Создать плейлист"
+                >
+                  <Plus size={14} />
+                </button>
+              )}
+            </div>
+
+            <div className="playlist-list">
+              {playlists.length === 0 ? (
+                <p style={{ padding: '8px 10px', fontSize: 12, color: 'var(--muted-2)' }}>
+                  Пока пусто
+                </p>
+              ) : (
+                playlists.map(pl => (
+                  <button
+                    key={pl.id}
+                    onClick={() => { setActivePlaylist(pl); setCurrentTab('home'); }}
+                    className={`plink ${activePlaylist?.id === pl.id ? 'active' : ''}`}
+                  >
+                    {pl.title}
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+
+          <div className="sidebar-footer">
+            {token && (
+              <div className="sidebar-actions">
+                <button
+                  onClick={() => setIsUploadOpen(true)}
+                  className="btn btn-glass"
+                  style={{ width: '100%' }}
+                >
+                  <UploadIcon size={17} />
+                  <span>Загрузить трек</span>
+                </button>
+                <button
+                  onClick={() => setIsImportOpen(true)}
+                  className="btn btn-primary"
+                  style={{ width: '100%' }}
+                >
+                  <Download size={17} />
+                  <span>Импорт трека</span>
+                </button>
+              </div>
+            )}
+
+            <button
+              onClick={() => setIsSettingsOpen(true)}
+              className="btn btn-glass"
+              style={{ width: '100%', padding: '10px 14px' }}
+            >
+              <Settings size={17} />
+              <span>Настройки</span>
+            </button>
+
+            {user ? (
+              <div className="user-card">
+                <div className="user-avatar">{user.email.charAt(0).toUpperCase()}</div>
+                <div className="user-meta">
+                  <div className="user-role">Профиль</div>
+                  <div className="user-email" title={user.email}>{user.email}</div>
+                </div>
+                <button
+                  onClick={handleLogout}
+                  className="icon-btn danger"
+                  style={{ width: 34, height: 34, borderRadius: 11 }}
+                  title="Выйти"
+                >
+                  <LogOut size={16} />
+                </button>
+              </div>
+            ) : (
+              <button
+                onClick={() => setIsAuthOpen(true)}
+                className="btn btn-glass"
+                style={{ width: '100%' }}
+              >
+                <LogIn size={17} />
+                <span>Войти / Регистрация</span>
+              </button>
+            )}
+          </div>
+        </aside>
+
+        {/* Main Content Area */}
+        <main className="content">
+          <div className="topbar glass">
+            <div className="topbar-copy">
+              <h1 className="page-title">{pageTitle}</h1>
+              <p className="page-sub">{pageSub}</p>
+            </div>
+
+            <div className="topbar-right">
+              {(currentTab === 'search' || currentTab === 'catalog') && !activePlaylist && (
+                <div className="search-wrap">
+                  <Search size={16} />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={e => setSearchQuery(e.target.value)}
+                    placeholder={currentTab === 'catalog'
+                      ? 'Поиск в подборках и каталоге…'
+                      : 'Библиотека и открытый каталог…'}
+                    className="glass-input"
+                  />
+                </div>
+              )}
+
+              <div className="topbar-actions">
+                <button
+                  type="button"
+                  className="icon-btn mobile-only"
+                  onClick={() => setIsSettingsOpen(true)}
+                  title="Настройки"
+                >
+                  <Settings size={18} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn mobile-only"
+                  onClick={() => setIsMobileMenuOpen(true)}
+                  title="Ещё"
+                >
+                  <MoreHorizontal size={18} />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="content-scroll">
+            {catalogStatus && <div className="status-line">{catalogStatus}</div>}
+
+            {currentTab === 'home' && !activePlaylist ? (
+              <HomeView
+                catalog={catalog}
+                catalogLoading={catalogLoading}
+                catalogSource={catalogSource}
+                library={tracks}
+                playlists={playlists}
+                currentTrackId={currentTrack?.id}
+                isPlaying={isPlaying}
+                analyser={analyser}
+                accent={accent}
+                accent2={accent2}
+                artwork={heroArtwork}
+                loadingTrackId={resolvingTrackId}
+                mood={mood}
+                onMood={setMood}
+                onStartWave={(moodId, genre) => { void startWave(moodId, genre); }}
+                onArtist={openArtist}
+                likes={likes}
+                dislikes={dislikes}
+                onToggleLikeTrack={toggleTrackLike}
+                onDislikeTrack={dislikeTrackById}
+                onOpenTrackSettings={openTrackSettings}
+                onPlay={(track) => playTrack(track, track.source === 'catalog' ? catalog : tracks)}
+                onOpenPlaylist={(playlist) => setActivePlaylist(playlist)}
+                onOpenCatalog={() => navTo('catalog')}
+                onOpenFullPlayer={() => setIsFullPlayerOpen(true)}
+              />
+            ) : currentTab === 'catalog' && !activePlaylist ? (
+              <CollectionsView
+                catalog={filteredCatalog}
+                loading={catalogLoading}
+                activeGenre={activeGenre}
+                currentTrackId={currentTrack?.id}
+                isPlaying={isPlaying}
+                loadingTrackId={resolvingTrackId}
+                onPlay={(track) => playTrack(track, filteredCatalog)}
+                onGenre={handleGenre}
+              />
+            ) : currentTab === 'playlists' && !activePlaylist ? (
+              <div>
+                <div className="section-head">
+                  <h2 className="section-title">Все плейлисты</h2>
+                  {token && (
+                    <button
+                      onClick={() => setIsCreatePlaylistOpen(true)}
+                      className="btn btn-glass"
+                      style={{ padding: '9px 14px', fontSize: 12.5 }}
+                    >
+                      <Plus size={15} />
+                      <span>Создать плейлист</span>
+                    </button>
+                  )}
+                </div>
+
+                {playlists.length === 0 ? (
+                  <div className="empty">
+                    <div className="empty-icon">
+                      <ListMusic size={28} />
+                    </div>
+                    <p className="empty-title">Плейлистов пока нет</p>
+                    <p className="empty-text">
+                      Создайте первую коллекцию и добавьте в неё любимые треки.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="playlist-grid">
+                    {playlists.map(pl => (
+                      <div key={pl.id} className="playlist-card">
+                        <div>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                            <div className="playlist-icon">
+                              <ListMusic size={20} />
+                            </div>
+                            {user && pl.userId === user.id && (
+                              <button
+                                onClick={() => deletePlaylist(pl.id)}
+                                className="icon-btn danger"
+                                style={{ width: 34, height: 34, borderRadius: 11 }}
+                                title="Удалить плейлист"
+                              >
+                                <Trash2 size={16} />
+                              </button>
+                            )}
+                          </div>
+                          <h3 className="playlist-name" title={pl.title}>{pl.title}</h3>
+                          <p className="playlist-count">{pl.trackIds.length} треков</p>
+                        </div>
+
+                        <button
+                          onClick={() => setActivePlaylist(pl)}
+                          className="btn btn-glass"
+                          style={{ width: '100%', padding: '10px 14px', fontSize: 12.5 }}
+                        >
+                          Открыть
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div>
+                {activePlaylist && (
+                  <div className="playlist-hero">
+                    <div className="playlist-hero-icon"><ListMusic size={30} /></div>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <span className="eyebrow">Коллекция</span>
+                      <h2 className="playlist-hero-title">{activePlaylist.title}</h2>
+                      <p className="page-sub">{activePlaylist.trackIds.length} треков</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => {
+                        const list = displayList;
+                        if (list.length) playTrack(list[0], list);
+                      }}
+                    >
+                      <Play size={16} fill="currentColor" /> Слушать
+                    </button>
+                  </div>
+                )}
+
+                <div className="track-list">
+                  {searchLoading && currentTab === 'search' && displayList.length === 0 ? (
+                    Array.from({ length: 7 }).map((_, index) => (
+                      <div className="track-row skeleton-row" key={`row-skeleton-${index}`}>
+                        <div className="track-main">
+                          <span className="skeleton-line" style={{ width: 22 }} />
+                          <span className="skeleton-cover mini" />
+                          <span style={{ flex: 1 }}>
+                            <span className="skeleton-line" style={{ width: '48%' }} />
+                            <span className="skeleton-line" style={{ width: '28%', marginTop: 7 }} />
+                          </span>
+                        </div>
+                      </div>
+                    ))
+                  ) : displayList.length === 0 ? (
+                    <div className="empty">
+                      <div className="empty-icon">
+                        <Music size={30} />
+                      </div>
+                      <p className="empty-title">
+                        {currentTab === 'search'
+                          ? searchLoading ? 'Ищем в каталоге…' : 'Треки не найдены'
+                          : currentTab === 'catalog' ? 'Каталог пуст' : 'Треки не найдены'}
+                      </p>
+                      <p className="empty-text">
+                        {currentTab === 'search'
+                          ? 'Попробуйте изменить запрос или загрузите новый трек.'
+                          : currentTab === 'catalog'
+                            ? catalogLoading
+                              ? 'Загружаем открытый каталог…'
+                              : 'Открытый каталог временно недоступен. Укажите адрес сервера в настройках или проверьте интернет.'
+                            : 'Загрузите трек через панель слева, чтобы начать прослушивание.'}
+                      </p>
+                    </div>
+                  ) : (
+                    displayList.map((track, index) =>
+                      renderTrackRow(track, index, currentTab !== 'playlists')
+                    )
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </main>
+      </div>
+
+      {/* Bottom Audio Player */}
+      <footer
+        className={`player glass ${isFullPlayerOpen ? 'is-hidden' : ''}`}
+        onTouchStart={(e) => {
+          const touch = e.touches[0];
+          footerTouchRef.current = { y: touch.clientY, time: Date.now() };
+        }}
+        onTouchEnd={(e) => {
+          const start = footerTouchRef.current;
+          if (!start) return;
+          footerTouchRef.current = null;
+          const touch = e.changedTouches[0];
+          if (start.y - touch.clientY > 55 && Date.now() - start.time < 700) {
+            setIsFullPlayerOpen(true);
+          }
+        }}
+      >
+        <div className="player-now" onClick={() => currentTrack && setIsFullPlayerOpen(true)} role="button" tabIndex={0}>
+          <div className="player-cover">
+            {currentTrack?.artwork ? (
+              <img src={currentTrack.artwork} alt="" style={{ width: '100%', height: '100%', borderRadius: 12, objectFit: 'cover' }} />
+            ) : (
+              <Music size={22} />
+            )}
+          </div>
+          <div style={{ minWidth: 0 }}>
+            <div className="player-title">{currentTrack ? currentTrack.title : 'Трек не выбран'}</div>
+            <div className="player-artist">
+              {currentTrack ? currentTrack.artist : 'Выберите трек для проигрывания'}
+            </div>
+          </div>
+          <button
+            type="button"
+            className="player-expand"
+            onClick={(e) => { e.stopPropagation(); if (currentTrack) setIsFullPlayerOpen(true); }}
+            title="Открыть плеер"
+          >
+            <ChevronUp size={16} />
+          </button>
+        </div>
+
+        <div className="player-center">
+          <div className="player-controls">
+            <button onClick={prevTrack} className="ctrl" title="Предыдущий">
+              <SkipBack size={17} className="fill-current" />
+            </button>
+            <button onClick={togglePlay} className="play-main" title={isPlaying ? 'Пауза' : 'Играть'}>
+              {isPlaying
+                ? <Pause size={19} className="fill-current" />
+                : <Play size={19} className="fill-current" style={{ marginLeft: 2 }} />}
+            </button>
+            <button onClick={nextTrack} className="ctrl" title="Следующий">
+              <SkipForward size={17} className="fill-current" />
+            </button>
+          </div>
+
+          <div className="progress-row">
+            <span>{formatTime(currentTime)}</span>
+            <input
+              type="range"
+              min={0}
+              max={duration || 100}
+              value={Math.min(currentTime, duration || 100)}
+              onChange={handleSeek}
+              className="glass-range"
+              style={{ background: rangeFill(progressPct) }}
+            />
+            <span>{formatTime(duration)}</span>
+          </div>
+        </div>
+
+        <div className="player-right">
+          <button
+            onClick={toggleLike}
+            className={`ctrl ${isLiked ? 'is-liked' : ''}`}
+            title={isLiked ? 'Убрать лайк' : 'Мне нравится'}
+            disabled={!currentTrack}
+          >
+            <Heart size={18} fill={isLiked ? 'currentColor' : 'none'} />
+          </button>
+          <button
+            onClick={() => setIsEqOpen(true)}
+            className="ctrl"
+            title="Эквалайзер"
+          >
+            <SlidersHorizontal size={18} />
+          </button>
+          <button
+            onClick={toggleMute}
+            className="ctrl"
+            title={isMuted ? 'Включить звук' : 'Выключить звук'}
+          >
+            {volume === 0 || isMuted ? <VolumeX size={18} /> : <Volume2 size={18} />}
+          </button>
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.01}
+            value={isMuted ? 0 : volume}
+            onChange={handleVolumeChange}
+            className="glass-range"
+            style={{ width: 96, background: rangeFill(volumePct) }}
+          />
+        </div>
+      </footer>
+
+      {/* Mobile navigation */}
+      <nav className="mobile-nav glass" aria-label="Основная навигация">
+        <button
+          onClick={() => navTo('home')}
+          className={currentTab === 'home' && !activePlaylist ? 'active' : ''}
+        >
+          <Waves size={22} />
+          <span>Волна</span>
+        </button>
+        <button
+          onClick={() => navTo('search')}
+          className={currentTab === 'search' && !activePlaylist ? 'active' : ''}
+        >
+          <Search size={22} />
+          <span>Поиск</span>
+        </button>
+        <button
+          onClick={() => navTo('playlists')}
+          className={currentTab === 'playlists' ? 'active' : ''}
+        >
+          <Library size={22} />
+          <span>Медиатека</span>
+        </button>
+        <button
+          onClick={() => navTo('catalog')}
+          className={currentTab === 'catalog' ? 'active' : ''}
+        >
+          <Compass size={22} />
+          <span>Подборки</span>
+        </button>
+      </nav>
+
+      {isMobileMenuOpen && (
+        <div className="mobile-sheet-overlay" onClick={() => setIsMobileMenuOpen(false)}>
+          <div className="mobile-sheet glass" onClick={(e) => e.stopPropagation()}>
+            <div className="mobile-sheet-head">
+              <strong>Действия</strong>
+              <button onClick={() => setIsMobileMenuOpen(false)} className="icon-btn" aria-label="Закрыть">
+                <X size={17} />
+              </button>
+            </div>
+            {token ? (
+              <>
+                <button onClick={() => { setIsUploadOpen(true); setIsMobileMenuOpen(false); }}>
+                  <UploadIcon size={18} /> Загрузить трек
+                </button>
+                <button onClick={() => { setIsImportOpen(true); setIsMobileMenuOpen(false); }}>
+                  <Download size={18} /> Импорт трека / альбома
+                </button>
+                <button onClick={() => { setIsCreatePlaylistOpen(true); setIsMobileMenuOpen(false); }}>
+                  <Plus size={18} /> Создать плейлист
+                </button>
+              </>
+            ) : (
+              <button onClick={() => { setIsAuthOpen(true); setIsMobileMenuOpen(false); }}>
+                <LogIn size={18} /> Войти / Регистрация
+              </button>
+            )}
+            <button onClick={() => { setIsSettingsOpen(true); setIsMobileMenuOpen(false); }}>
+              <Settings size={18} /> Настройки OpenMusic
+            </button>
+            <button onClick={() => { setIsEqOpen(true); setIsMobileMenuOpen(false); }}>
+              <SlidersHorizontal size={18} /> Эквалайзер
+            </button>
+            {user && (
+              <button className="danger" onClick={() => { handleLogout(); setIsMobileMenuOpen(false); }}>
+                <LogOut size={18} /> Выйти
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Fullscreen player */}
+      <FullPlayer
+        isOpen={isFullPlayerOpen}
+        track={currentTrack}
+        isPlaying={isPlaying}
+        currentTime={currentTime}
+        duration={duration}
+        volume={volume}
+        isMuted={isMuted}
+        isLiked={isLiked}
+        analyser={analyser}
+        accent={accent}
+        accent2={accent2}
+        onClose={() => setIsFullPlayerOpen(false)}
+        onPlayPause={togglePlay}
+        onNext={nextTrack}
+        onPrev={prevTrack}
+        onSeek={seekTo}
+        onToggleLike={toggleLike}
+        onDislike={dislikeTrack}
+        onToggleMute={toggleMute}
+        onVolume={setVolumeValue}
+        onOpenEqualizer={() => setIsEqOpen(true)}
+        onOpenTrackSettings={() => { if (currentTrack) openTrackSettings(currentTrack); }}
+      />
+
+      <EqualizerModal
+        isOpen={isEqOpen}
+        onClose={() => setIsEqOpen(false)}
+        settings={eqSettings}
+        onChange={updateEq}
+      />
+
+      <TrackSettingsModal
+        isOpen={!!trackSettingsTrack}
+        track={trackSettingsTrack}
+        globalEq={eqSettings}
+        onClose={() => setTrackSettingsTrack(null)}
+        onApply={applyTrackEq}
+      />
+
+      {/* Modals */}
+      <AuthModal
+        isOpen={isAuthOpen}
+        onClose={() => setIsAuthOpen(false)}
+        onSuccess={(t, u) => {
+          setToken(t);
+          setUser(u);
+        }}
+      />
+
+      {token && (
+        <UploadModal
+          isOpen={isUploadOpen}
+          onClose={() => setIsUploadOpen(false)}
+          token={token}
+          onTrackUploaded={fetchTracks}
+        />
+      )}
+
+      {token && (
+        <ImportModal
+          isOpen={isImportOpen}
+          onClose={() => setIsImportOpen(false)}
+          token={token}
+          onTrackImported={() => {
+            void fetchTracks();
+            void fetchPlaylists();
+            setActivePlaylist(null);
+            setCurrentTab('home');
+          }}
+        />
+      )}
+
+      {token && (
+        <CreatePlaylistModal
+          isOpen={isCreatePlaylistOpen}
+          onClose={() => setIsCreatePlaylistOpen(false)}
+          token={token}
+          tracks={tracks}
+          onPlaylistCreated={fetchPlaylists}
+        />
+      )}
+
+      <SettingsModal
+        isOpen={isSettingsOpen}
+        onClose={() => setIsSettingsOpen(false)}
+        settings={settings}
+        onSave={saveSettings}
+        onApplyDesign={applyDesign}
+        onOpenEqualizer={() => { setIsSettingsOpen(false); setIsEqOpen(true); }}
+        eqEnabled={eqSettings.enabled}
+      />
+    </div>
+  );
+}
+
+export default App;

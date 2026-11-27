@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="ru" data-theme="yandex">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+    <meta name="theme-color" content="#0B0B0E" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>OpenMusic — музыка без границ</title>
+    <style>
+      html { background: #0b0b0e; }
+      body { margin: 0; background: #0b0b0e; color: #fff8e8; }
+      #boot-splash {
+        position: fixed;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        background: #0b0b0e;
+        font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+        transition: opacity 0.4s ease;
+      }
+      #boot-splash span {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        font-size: 15px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        color: rgba(255, 248, 232, 0.7);
+      }
+      #boot-splash i {
+        width: 12px;
+        height: 12px;
+        border-radius: 50%;
+        background: linear-gradient(135deg, #ffcc00, #ff7a00);
+        box-shadow: 0 0 18px rgba(255, 204, 0, 0.6);
+        animation: boot-pulse 1.2s ease-in-out infinite;
+      }
+      @keyframes boot-pulse {
+        0%, 100% { transform: scale(0.85); opacity: 0.6; }
+        50% { transform: scale(1.15); opacity: 1; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <div id="boot-splash"><span><i></i> OpenMusic</span></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

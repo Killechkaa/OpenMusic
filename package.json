@@ -1,0 +1,66 @@
+{
+  "name": "openmusic-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "OpenMusic streaming app packaged as a Windows desktop application (Electron + local backend/S3).",
+  "productName": "OpenMusic",
+  "main": "main.js",
+  "author": "OpenMusic",
+  "license": "MIT",
+  "scripts": {
+    "build:backend": "npm --prefix backend run build",
+    "build:frontend": "npm --prefix frontend run build",
+    "build:all": "npm run build:backend && npm run build:frontend",
+    "app:dev": "electron .",
+    "app:build": "npm run build:all && electron-builder --win"
+  },
+  "build": {
+    "appId": "com.openmusic.desktop",
+    "productName": "OpenMusic",
+    "icon": "build/icon.png",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "main.js",
+      "package.json",
+      "build/icon.ico",
+      "build/icon.png",
+      "backend/dist/**/*",
+      "frontend/dist/**/*"
+    ],
+    "asar": true,
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "OpenMusic-${version}-portable.exe"
+    }
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1176.0",
+    "bcryptjs": "^2.4.3",
+    "cors": "^2.8.6",
+    "dotenv": "^16.6.1",
+    "express": "^4.22.3",
+    "express-rate-limit": "^7.5.1",
+    "helmet": "^7.2.0",
+    "jsonwebtoken": "^9.0.3",
+    "multer": "^1.4.5-lts.2",
+    "nodemailer": "^10.6.1",
+    "s3rver": "^3.7.1",
+    "yt-dlp-wrap": "^2.3.12"
+  },
+  "devDependencies": {
+    "electron": "^45.4.1",
+    "electron-builder": "^26.18.0"
+  }
+}
