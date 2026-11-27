@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AudioLines, Ban, ChevronRight, Cpu, Disc3, Drum, Flame, Guitar, Headphones, Heart, ListMusic,
   Loader2, Mic2, Moon, Music, Music4, Piano, Play, Plus, Radio, Settings2, Sparkles, Star, Target,
@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { Playlist, Track } from '../types';
+import { loadCatalogSections, type CatalogSection } from '../api';
 import { WaveVisualizer } from './WaveVisualizer';
 
 export interface MoodOption {
@@ -204,6 +205,21 @@ export const HomeView: React.FC<HomeViewProps> = ({
 }) => {
   const [genresOpen, setGenresOpen] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
+  const [sections, setSections] = useState<CatalogSection[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    loadCatalogSections(50)
+      .then((result) => {
+        if (!cancelled) setSections(result.sections);
+      })
+      .catch(() => {
+        /* Fall back to the trending catalog below. */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const coverFor = (playlist: Playlist): string | null => {
     for (const id of playlist.trackIds) {
@@ -511,6 +527,29 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </div>
         )}
       </Carousel>
+
+      {sections
+        .filter((section) => section.id !== 'ru-popular' && section.tracks.length > 0)
+        .map((section) => (
+          <Carousel
+            key={section.id}
+            title={section.title}
+            subtitle="Подборка каталога · обновляется каждые 5 минут"
+            action="Смотреть все"
+            onAction={onOpenCatalog}
+          >
+            {section.tracks.slice(0, 16).map((track) => (
+              <TrackCard
+                key={track.id}
+                track={track}
+                isCurrent={currentTrackId === track.id}
+                isPlaying={isPlaying}
+                isLoading={loadingTrackId === track.id}
+                onPlay={onPlay}
+              />
+            ))}
+          </Carousel>
+        ))}
 
       {playlists.length > 0 && (
         <Carousel

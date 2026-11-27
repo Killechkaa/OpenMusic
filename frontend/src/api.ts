@@ -198,7 +198,7 @@ async function requestCatalog(path: string, timeoutMs = 20000): Promise<Track[]>
   return data.tracks as Track[];
 }
 
-export async function fetchCatalogTrending(limit = 40): Promise<Track[]> {
+export async function fetchCatalogTrending(limit = 50): Promise<Track[]> {
   return requestCatalog(`/api/catalog/trending?limit=${Math.min(Math.max(limit, 1), 100)}`);
 }
 
@@ -208,10 +208,30 @@ export async function fetchCatalogGenre(genre: string, limit = 50): Promise<Trac
   );
 }
 
-export async function searchCatalog(query: string, limit = 40): Promise<Track[]> {
+export async function searchCatalog(query: string, limit = 50): Promise<Track[]> {
   return requestCatalog(
     `/api/catalog/search?q=${encodeURIComponent(query)}&limit=${Math.min(Math.max(limit, 1), 100)}`,
   );
+}
+
+export interface CatalogSection {
+  id: string;
+  title: string;
+  tracks: Track[];
+}
+
+export async function fetchCatalogSections(limit = 50): Promise<CatalogSection[]> {
+  const response = await apiFetch(`/api/catalog/sections?limit=${Math.min(Math.max(limit, 1), 100)}`, {}, 25000);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(String(data?.error || `Каталог ответил HTTP ${response.status}`));
+  }
+  if (!Array.isArray(data?.sections)) throw new Error('Некорректный ответ подборок каталога');
+  return (data.sections as CatalogSection[]).map((section) => ({
+    id: String(section.id),
+    title: String(section.title),
+    tracks: Array.isArray(section.tracks) ? section.tracks : [],
+  }));
 }
 
 /**
@@ -224,7 +244,7 @@ export async function loadCatalog(options: {
   genre?: string;
   cacheKey?: string;
 } = {}): Promise<{ tracks: Track[]; source: CatalogSource; cachedAt?: number }> {
-  const limit = options.limit ?? 40;
+  const limit = options.limit ?? 50;
   const cacheKey = options.cacheKey || `catalog:${options.genre || 'trending'}:${limit}`;
 
   try {
@@ -240,15 +260,33 @@ export async function loadCatalog(options: {
   }
 
   const cached = cacheGet<Track[]>(cacheKey)
-    || cacheGet<Track[]>('catalog:trending:40')
-    || cacheGet<Track[]>('catalog:trending:50');
+    || cacheGet<Track[]>('catalog:trending:50')
+    || cacheGet<Track[]>('catalog:trending:40');
   if (cached) return { tracks: cached.value, source: 'cache', cachedAt: cached.at };
   return { tracks: [], source: 'cache' };
 }
 
+export async function loadCatalogSections(
+  limit = 50
+): Promise<{ sections: CatalogSection[]; source: CatalogSource; cachedAt?: number }> {
+  const cacheKey = `catalog:sections:${limit}`;
+  try {
+    const sections = await fetchCatalogSections(limit);
+    if (sections.length) {
+      cacheSet(cacheKey, sections);
+      return { sections, source: 'backend' };
+    }
+  } catch (err) {
+    console.warn('Catalog sections request failed:', err);
+  }
+  const cached = cacheGet<CatalogSection[]>(cacheKey);
+  if (cached) return { sections: cached.value, source: 'cache', cachedAt: cached.at };
+  return { sections: [], source: 'cache' };
+}
+
 export async function searchCatalogCached(
   query: string,
-  limit = 40
+  limit = 50
 ): Promise<{ tracks: Track[]; source: CatalogSource }> {
   const cacheKey = `search:${query.toLowerCase()}:${limit}`;
   try {

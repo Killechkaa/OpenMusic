@@ -143,6 +143,7 @@ export function App() {
   const playAbortRef = useRef<AbortController | null>(null);
   const prefetchedStreamsRef = useRef<Set<string>>(new Set());
   const prefetchProgressGuardRef = useRef<string | null>(null);
+  const consecutiveErrorsRef = useRef(0);
   const audioErrorTimerRef = useRef<number | null>(null);
   const eqRef = useRef<EqSettings>(eqSettings);
   const statusTimerRef = useRef<number | null>(null);
@@ -450,8 +451,19 @@ export function App() {
       audio.addEventListener('canplay', retry, { once: true });
     });
 
-    prefetchNextInQueue(track, queue);
     prefetchLyrics(track);
+
+    // Warm the next queue item a few seconds after the current track starts.
+    // This used to happen only at the 75% mark in `handleTimeUpdate`, which was
+    // too late for slow yt-dlp resolves. The guard prevents duplicate timers.
+    if (prefetchProgressGuardRef.current !== track.id) {
+      prefetchProgressGuardRef.current = track.id;
+      const scheduleId = requestId ?? playRequestIdRef.current;
+      window.setTimeout(() => {
+        if (scheduleId !== playRequestIdRef.current) return;
+        prefetchNextInQueue(track);
+      }, 3000);
+    }
   };
 
   const playTrack = (track: Track, queue?: Track[]) => {
@@ -475,7 +487,6 @@ export function App() {
     prefetchLyrics(track);
 
     queueRef.current = queue || queueRef.current;
-    prefetchNextInQueue(track);
     playResolvedTrack(track, queue, requestId);
   };
 
@@ -506,21 +517,6 @@ export function App() {
     lastTimeUpdateRef.current = now;
     const time = audio.currentTime;
     setCurrentTime(time);
-
-    const track = currentTrack;
-    if (!track) return;
-    const total = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : duration;
-    if (!total) return;
-    const nearEnd = time / total >= 0.75 || total - time <= 25;
-    if (!nearEnd || prefetchProgressGuardRef.current === track.id) return;
-
-    const list = queueRef.current;
-    const index = list.findIndex(item => item.id === track.id);
-    const upcoming = index >= 0 ? list[index + 1] : undefined;
-    if (!upcoming || upcoming.id === track.id || !isStreamTrack(upcoming)) return;
-
-    prefetchProgressGuardRef.current = track.id;
-    void prefetchStreamTrack(upcoming);
   };
 
   const handleAudioError = () => {
@@ -529,9 +525,18 @@ export function App() {
     if (!audio.getAttribute('src')) return;
     if (audio.error?.code === 1) return;
 
-    flash(`Не удалось воспроизвести «${currentTrack.title}»`, 5000);
+    flash('Ошибка загрузки потока трека', 5000);
     setIsPlaying(false);
-    if (audioErrorTimerRef.current !== null) return;
+
+    if (consecutiveErrorsRef.current > 0) {
+      if (audioErrorTimerRef.current !== null) {
+        window.clearTimeout(audioErrorTimerRef.current);
+        audioErrorTimerRef.current = null;
+      }
+      return;
+    }
+
+    consecutiveErrorsRef.current += 1;
 
     const requestId = playRequestIdRef.current;
     audioErrorTimerRef.current = window.setTimeout(() => {
@@ -967,6 +972,10 @@ export function App() {
         onEnded={nextTrack}
         onError={handleAudioError}
         onPlay={() => setIsPlaying(true)}
+        onPlaying={() => {
+          consecutiveErrorsRef.current = 0;
+          setIsPlaying(true);
+        }}
         onPause={() => setIsPlaying(false)}
       />
 

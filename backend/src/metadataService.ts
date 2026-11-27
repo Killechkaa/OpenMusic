@@ -33,7 +33,7 @@ export interface StreamTrack {
 
 interface CacheEntry {
   expiresAt: number;
-  value: Promise<StreamTrack[]>;
+  value: Promise<unknown>;
 }
 
 const cache = new Map<string, CacheEntry>();
@@ -51,9 +51,9 @@ function pruneCache(): void {
   }
 }
 
-function cached(key: string, loader: () => Promise<StreamTrack[]>): Promise<StreamTrack[]> {
+function cached<T>(key: string, loader: () => Promise<T>): Promise<T> {
   const hit = cache.get(key);
-  if (hit && hit.expiresAt > Date.now()) return hit.value;
+  if (hit && hit.expiresAt > Date.now()) return hit.value as Promise<T>;
 
   const value = loader().catch((err) => {
     cache.delete(key);
@@ -255,10 +255,10 @@ function rssEntries(feed: any): any[] {
   return Array.isArray(entries) ? entries : [entries];
 }
 
-async function itunesSearch(query: string, limit = 30, country = 'ru'): Promise<StreamTrack[]> {
+async function itunesSearch(query: string, limit = 60, country = 'ru'): Promise<StreamTrack[]> {
   const q = cleanText(query, '', 200);
   if (!q) return [];
-  const url = `${ITUNES}/search?term=${encodeURIComponent(q)}&media=music&entity=song&limit=${clampInt(limit, 1, 100, 30)}&country=${country}`;
+  const url = `${ITUNES}/search?term=${encodeURIComponent(q)}&media=music&entity=song&limit=${clampInt(limit, 1, 100, 60)}&country=${country}`;
   const data = await fetchJson(url);
   const list: any[] = Array.isArray(data?.results) ? data.results : [];
   return list.map(fromItunes).filter((item): item is StreamTrack => !!item);
@@ -288,7 +288,7 @@ async function itunesSearchPrimary(query: string, limit = 30): Promise<StreamTra
 }
 
 async function itunesTrending(limit: number): Promise<StreamTrack[]> {
-  const n = clampInt(limit, 1, 100, 50);
+  const n = clampInt(limit, 1, 100, 60);
 
   try {
     const feed = await fetchJson(`${ITUNES}/ru/rss/topsongs/limit=${n}/json`);
@@ -334,6 +334,23 @@ async function itunesTrending(limit: number): Promise<StreamTrack[]> {
   return rssEntries(feed)
     .map((entry) => fromItunesRss(entry))
     .filter((item): item is StreamTrack => !!item);
+}
+
+/** Global chart: US/GB storefronts first, Deezer chart as the fallback. */
+async function itunesWorldChart(limit: number): Promise<StreamTrack[]> {
+  const n = clampInt(limit, 1, 100, 60);
+  for (const country of ['us', 'gb']) {
+    try {
+      const feed = await fetchJson(`${ITUNES}/${country}/rss/topsongs/limit=${n}/json`);
+      const tracks = rssEntries(feed)
+        .map((entry) => fromItunesRss(entry))
+        .filter((item): item is StreamTrack => !!item);
+      if (tracks.length) return tracks.slice(0, n);
+    } catch {
+      /* next storefront / Deezer below */
+    }
+  }
+  return deezerChart(n);
 }
 
 async function itunesGenre(genre: string, limit: number): Promise<StreamTrack[]> {
@@ -399,9 +416,9 @@ function fromDeezer(raw: any): StreamTrack | null {
   };
 }
 
-async function deezerSearch(query: string, limit = 30): Promise<StreamTrack[]> {
+async function deezerSearch(query: string, limit = 60): Promise<StreamTrack[]> {
   const data = await fetchJson(
-    `${DEEZER}/search?q=${encodeURIComponent(query)}&limit=${clampInt(limit, 1, 100, 30)}`,
+    `${DEEZER}/search?q=${encodeURIComponent(query)}&limit=${clampInt(limit, 1, 100, 60)}`,
   );
   const list: any[] = Array.isArray(data?.data) ? data.data : [];
   return list.map(fromDeezer).filter((item): item is StreamTrack => !!item);
@@ -417,8 +434,8 @@ async function deezerChart(limit: number): Promise<StreamTrack[]> {
  * Public API (all results cached for 30 minutes)
  * ------------------------------------------------------------------ */
 
-export function trendingTracks(limit = 50): Promise<StreamTrack[]> {
-  const n = clampInt(limit, 1, 100, 50);
+export function trendingTracks(limit = 60): Promise<StreamTrack[]> {
+  const n = clampInt(limit, 1, 100, 60);
   return cached(`trending:${n}`, async () => {
     try {
       const tracks = await itunesTrending(n);
@@ -445,17 +462,66 @@ export function genreTracks(genre: string, limit = 50): Promise<StreamTrack[]> {
   });
 }
 
-export function searchTracks(query: string, limit = 40): Promise<StreamTrack[]> {
+export function searchTracks(query: string, limit = 60): Promise<StreamTrack[]> {
   const q = cleanText(query, '', 200);
-  const n = clampInt(limit, 1, 100, 40);
+  const n = clampInt(limit, 1, 100, 60);
   if (q.length < 2) return Promise.resolve([]);
   return cached(`search:${normalize(q)}:${n}`, async () => {
-    try {
-      const tracks = await itunesSearchPrimary(q, n);
-      if (tracks.length) return tracks;
-    } catch {
-      /* Deezer search below */
+    const settled = await Promise.allSettled([
+      itunesSearchPrimary(q, n),
+      deezerSearch(q, n),
+    ]);
+    const batches: StreamTrack[][] = [];
+    for (const batch of settled) {
+      if (batch.status === 'fulfilled' && batch.value.length) {
+        batches.push(batch.value);
+      }
     }
-    return deezerSearch(q, n).catch(() => []);
+    return mergeTracks(batches, n);
+  });
+}
+
+/* ------------------------------------------------------------------ *
+ * Home / catalog sections (8 rich categories, 50 tracks each)
+ * ------------------------------------------------------------------ */
+
+export interface CatalogSection {
+  id: string;
+  title: string;
+  tracks: StreamTrack[];
+}
+
+const CATALOG_SECTIONS: Array<{
+  id: string;
+  title: string;
+  load: (limit: number) => Promise<StreamTrack[]>;
+}> = [
+  { id: 'ru-popular', title: 'Популярное в России', load: (n) => trendingTracks(n) },
+  { id: 'world-hits', title: 'Мировые хиты', load: (n) => itunesWorldChart(n) },
+  { id: 'hip-hop', title: 'Хип-хоп / Рэп', load: (n) => genreTracks('hip-hop/rap', n) },
+  { id: 'pop', title: 'Поп', load: (n) => genreTracks('pop', n) },
+  { id: 'rock', title: 'Рок', load: (n) => genreTracks('rock', n) },
+  { id: 'electronic', title: 'Электроника', load: (n) => genreTracks('electronic', n) },
+  { id: 'phonk', title: 'Фонк', load: (n) => genreTracks('phonk', n) },
+  { id: 'indie', title: 'Инди', load: (n) => genreTracks('indie', n) },
+];
+
+export function catalogSections(limit = 50): Promise<CatalogSection[]> {
+  const n = clampInt(limit, 1, 100, 50);
+  return cached(`sections:${n}`, async () => {
+    const settled = await Promise.allSettled(
+      CATALOG_SECTIONS.map(async (section) => ({
+        id: section.id,
+        title: section.title,
+        tracks: (await section.load(n)).slice(0, n),
+      })),
+    );
+    const sections: CatalogSection[] = [];
+    for (const result of settled) {
+      if (result.status !== 'fulfilled') continue;
+      if (!result.value.tracks.length) continue;
+      sections.push(result.value);
+    }
+    return sections;
   });
 }

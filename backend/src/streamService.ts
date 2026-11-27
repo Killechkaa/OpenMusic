@@ -272,9 +272,11 @@ function createProxyAgent(proxyUrl: string, target: URL): http.Agent {
       .catch((err: Error) => callback(err));
   };
 
+  const agentOptions = { keepAlive: false, createConnection } as any;
+
   return secure
-    ? new https.Agent({ keepAlive: false, createConnection: createConnection as any })
-    : new http.Agent({ keepAlive: false, createConnection: createConnection as any });
+    ? new https.Agent(agentOptions)
+    : new http.Agent(agentOptions);
 }
 
 function parseSearchEntries(raw: string): SearchEntry[] {
@@ -400,7 +402,8 @@ export async function resolveDirectAudioUrl(
 
 function openRemoteStream(
   url: string,
-  rangeHeader?: string
+  rangeHeader?: string,
+  proxy?: string | null
 ): Promise<IncomingMessage> {
   return new Promise<IncomingMessage>((resolve, reject) => {
     const parsed = new URL(url);
@@ -419,6 +422,7 @@ function openRemoteStream(
         port: parsed.port || undefined,
         path: `${parsed.pathname}${parsed.search}`,
         headers,
+        ...(proxy ? { agent: createProxyAgent(proxy, parsed) } : {}),
       },
       (response) => resolve(response)
     );
@@ -454,9 +458,10 @@ function pipeUpstream(
 async function proxyRemoteAudio(
   res: Response,
   url: string,
-  rangeHeader?: string
+  rangeHeader?: string,
+  proxy?: string | null
 ): Promise<void> {
-  const upstream = await openRemoteStream(url, rangeHeader);
+  const upstream = await openRemoteStream(url, rangeHeader, proxy);
   const status = upstream.statusCode ?? 0;
 
   if (status >= 400 || status === 0) {
@@ -597,64 +602,90 @@ async function performDownload(
   const existing = await getCachedObject(meta.artist, meta.title);
   if (existing) return existing.key;
 
-  const source = await resolveSource(meta);
+  const channel = await getNetworkChannel();
   const workDir = path.join(os.tmpdir(), 'openmusic-stream');
   await fsp.mkdir(workDir, { recursive: true });
 
-  const base = crypto
-    .createHash('sha256')
-    .update(source.videoUrl)
-    .digest('hex')
-    .slice(0, 16);
-  const template = path.join(workDir, `${base}.%(ext)s`);
+  const attempts = [
+    `ytsearch1:${searchQuery(meta)} Official Audio`,
+    `scsearch1:${searchQuery(meta)}`,
+  ];
 
-  try {
-    await runYtDlp([
-      '-f',
-      'bestaudio[ext=m4a]/bestaudio/best',
-      '--no-playlist',
-      '--no-warnings',
-      '--no-progress',
-      '-o',
-      template,
-      source.videoUrl,
-    ]);
+  let lastError: unknown = null;
+  for (const target of attempts) {
+    const base = crypto
+      .createHash('sha256')
+      .update(`${target}:${buildCacheKey(meta.artist, meta.title)}`)
+      .digest('hex')
+      .slice(0, 16);
+    const template = path.join(workDir, `${base}.%(ext)s`);
 
-    const produced = (await fsp.readdir(workDir)).filter((name) =>
-      name.startsWith(`${base}.`)
-    );
-    if (produced.length === 0) {
-      throw new Error('yt-dlp produced no audio file');
+    try {
+      await runYtDlp(
+        [
+          '-f',
+          'bestaudio[ext=m4a]/bestaudio/best',
+          '--no-playlist',
+          '--no-warnings',
+          '--no-progress',
+          '--socket-timeout', '10',
+          '--match-filter', 'duration > 45 & duration < 600',
+          '--extractor-args', 'youtube:player_client=android,web',
+          ...proxyArgs(channel.proxy),
+          '-o',
+          template,
+          target,
+        ],
+        120_000
+      );
+
+      const produced = (await fsp.readdir(workDir)).filter((name) =>
+        name.startsWith(`${base}.`)
+      );
+      if (produced.length === 0) {
+        throw new Error(`yt-dlp produced no audio file (${target})`);
+      }
+
+      const filePath = path.join(workDir, produced[0]);
+      const stat = await fsp.stat(filePath);
+      if (stat.size === 0) {
+        throw new Error('yt-dlp produced an empty audio file');
+      }
+
+      await s3Client.send(
+        new PutObjectCommand({
+          Bucket: BUCKET_NAME,
+          Key: key,
+          Body: fs.createReadStream(filePath),
+          ContentType: 'audio/mp4',
+          ContentLength: stat.size,
+        })
+      );
+
+      console.log(`[stream] cached ${key} (${stat.size} bytes)`);
+      return key;
+    } catch (err) {
+      lastError = err;
+      console.warn(
+        `[stream] download miss for ${searchQuery(meta)} (${target}):`,
+        (err as Error)?.message ?? err
+      );
+    } finally {
+      const leftovers = (await fsp.readdir(workDir).catch(() => [] as string[]))
+        .filter((name) => name.startsWith(`${base}.`));
+      await Promise.all(
+        leftovers.map((name) =>
+          fsp.unlink(path.join(workDir, name)).catch(() => undefined)
+        )
+      );
     }
-
-    const filePath = path.join(workDir, produced[0]);
-    const stat = await fsp.stat(filePath);
-    if (stat.size === 0) {
-      throw new Error('yt-dlp produced an empty audio file');
-    }
-
-    await s3Client.send(
-      new PutObjectCommand({
-        Bucket: BUCKET_NAME,
-        Key: key,
-        Body: fs.createReadStream(filePath),
-        ContentType: 'audio/mp4',
-        ContentLength: stat.size,
-      })
-    );
-
-    console.log(`[stream] cached ${key} (${stat.size} bytes)`);
-  } finally {
-    const leftovers = (await fsp.readdir(workDir).catch(() => [] as string[]))
-      .filter((name) => name.startsWith(`${base}.`));
-    await Promise.all(
-      leftovers.map((name) =>
-        fsp.unlink(path.join(workDir, name)).catch(() => undefined)
-      )
-    );
   }
 
-  return key;
+  throw new StreamNotFoundError(
+    `Could not cache ${meta.artist} - ${meta.title}: ${
+      (lastError as Error)?.message ?? 'unknown error'
+    }`
+  );
 }
 
 const inFlightDownloads = new Map<string, Promise<string>>();
@@ -692,14 +723,14 @@ export async function playStreamTrack(
     return 's3';
   }
 
-  const source = await resolveSource(meta);
-  const directUrl = await resolveDirectAudioUrl(source.videoUrl);
+  const channel = await getNetworkChannel();
+  const directUrl = await resolveFastAudioUrl(meta, channel);
 
   void cacheTrackToS3(meta).catch((err) => {
     console.error('[stream] background cache failed:', err);
   });
 
-  await proxyRemoteAudio(res, directUrl, rangeHeader);
+  await proxyRemoteAudio(res, directUrl, rangeHeader, channel.proxy);
   return 'upstream';
 }
 

@@ -3,6 +3,7 @@ import { GetObjectCommand } from '@aws-sdk/client-s3';
 import { s3Client, BUCKET_NAME } from './s3.js';
 import { db } from './db.js';
 import {
+  catalogSections,
   genreTracks,
   searchTracks,
   trendingTracks,
@@ -99,6 +100,28 @@ router.get('/search', async (req, res) => {
   } catch (err: any) {
     console.error('[Catalog] search failed:', err?.message || err);
     return res.status(502).json({ error: 'Не удалось выполнить поиск по каталогу' });
+  }
+});
+
+router.get('/sections', async (req, res) => {
+  const limit = clampInt(req.query.limit, 1, 100, 50);
+  try {
+    const sections = await catalogSections(limit);
+    if (!sections.length) {
+      return res.status(502).json({ error: 'Не удалось загрузить подборки каталога' });
+    }
+    res.set('Cache-Control', 'public, max-age=300');
+    return res.json({
+      sections: sections.map((section) => ({
+        ...section,
+        tracks: section.tracks.map(toCard),
+      })),
+      total: sections.reduce((sum, section) => sum + section.tracks.length, 0),
+      updatedAt: new Date().toISOString(),
+    });
+  } catch (err: any) {
+    console.error('[Catalog] sections failed:', err?.message || err);
+    return res.status(502).json({ error: 'Не удалось загрузить подборки каталога' });
   }
 });
 
