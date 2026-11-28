@@ -18,7 +18,18 @@ interface ImportProgress {
   failed: number;
   playlist?: { id: string; title: string } | null;
   error?: string;
+  errorCode?: string;
 }
+
+const describeImportError = (code?: string, fallback?: string) => {
+  if (code === 'YANDEX_AUTH_REQUIRED' || code === 'YANDEX_CAPTCHA') {
+    return 'Яндекс Музыка заблокировала автоматический запрос (нужна авторизация или мешает капча). Вставьте Cookie из браузера или скопируйте список треков текстом.';
+  }
+  if (code === 'YANDEX_HTTP_ERROR') {
+    return 'Ошибка сети или сервера при обращении к Яндекс Музыке. Попробуйте ещё раз позже.';
+  }
+  return fallback || 'Не удалось импортировать трек';
+};
 
 interface ImportSummary {
   count: number;
@@ -41,6 +52,70 @@ const MAX_LIST_LINES = 250;
 const LIST_PLACEHOLDER =
   'Кишлак - Сборник хуйни и картинки\nПтицу ЕМЪ - Птицу СЪЕМ\n...';
 
+const INVISIBLE_RE = /[\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g;
+const YANDEX_TIMING_RE = /^(?:\d{1,2}:)?\d{1,2}:[0-5]\d$/;
+const ARTWORK_ALT_RE = /^трек\s+(.+)$/i;
+const INLINE_SEPARATOR_RE = /\s[-\u2013\u2014]\s/;
+
+/**
+ * Turns a "dirty" Yandex Music copy into a compact `Артист - Трек` list.
+ * Returns `null` when the paste has no Yandex markers, so plain text and
+ * already formatted lists keep their original shape.
+ */
+function normalizeYandexPaste(text: string): string | null {
+  const lines = text
+    .replace(/\r\n?/g, '\n')
+    .replace(/\t/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(INVISIBLE_RE, '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+
+  const hasMarkers = lines.some((line) => ARTWORK_ALT_RE.test(line) || YANDEX_TIMING_RE.test(line));
+  if (!hasMarkers) return null;
+
+  // Drop cover alt text when the next line repeats (or extends) the title.
+  const stripped: string[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const alt = lines[i].match(ARTWORK_ALT_RE);
+    if (alt) {
+      const captured = alt[1].trim().toLowerCase();
+      const next = (lines[i + 1] || '').toLowerCase();
+      if (next && (next === captured || next.startsWith(captured))) continue;
+    }
+    stripped.push(lines[i]);
+  }
+
+  const output: string[] = [];
+  let block: string[] = [];
+  const flushBlock = () => {
+    if (!block.length) return;
+    if (block.length >= 2) output.push(`${block[1]} - ${block[0]}`);
+    else output.push(block[0]);
+    block = [];
+  };
+
+  for (const line of stripped) {
+    if (YANDEX_TIMING_RE.test(line)) {
+      flushBlock();
+      continue;
+    }
+    if (INLINE_SEPARATOR_RE.test(line)) {
+      flushBlock();
+      output.push(line);
+      continue;
+    }
+    block.push(line);
+    // Safety net for long runs without a timing: emit the oldest pair.
+    if (block.length > 3) {
+      output.push(`${block[1]} - ${block[0]}`);
+      block = block.slice(2);
+    }
+  }
+  flushBlock();
+
+  return output.join('\n');
+}
+
 const SUPPORTED_SERVICES = [
   'Яндекс Музыка',
   'Spotify',
@@ -62,6 +137,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   const [query, setQuery] = useState('');
   const [mode, setMode] = useState<ImportMode>('link');
   const [listText, setListText] = useState('');
+  const [cookies, setCookies] = useState('');
+  const [showCookies, setShowCookies] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [jobId, setJobId] = useState<string | null>(null);
@@ -110,7 +187,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         } else if (data.status === 'error') {
           setLoading(false);
           setJobId(null);
-          setError(data.error || 'Не удалось импортировать трек');
+          setError(describeImportError(data.errorCode, data.error));
         }
       } catch (err: any) {
         if (cancelled) return;
@@ -132,6 +209,18 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
   const isListMode = mode === 'list';
   const listLines = listText.split(/\r?\n/).filter((line) => line.trim()).length;
+
+  const handleListPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const pasted = e.clipboardData.getData('text');
+    if (!pasted) return;
+    const normalized = normalizeYandexPaste(pasted);
+    if (normalized === null) return; // plain text / ready list — default paste
+    e.preventDefault();
+    const el = e.currentTarget;
+    const start = el.selectionStart ?? listText.length;
+    const end = el.selectionEnd ?? listText.length;
+    setListText(`${listText.slice(0, start)}${normalized}${listText.slice(end)}`);
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -159,12 +248,15 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`,
         },
-        body: JSON.stringify({ query: value }),
+        body: JSON.stringify({
+          query: value,
+          ...(cookies.trim() ? { cookies: cookies.trim() } : {}),
+        }),
       });
 
       const data = await res.json();
       if (!res.ok || !data.jobId) {
-        throw new Error(data.error || 'Не удалось начать импорт');
+        throw new Error(describeImportError(data.errorCode, data.error || 'Не удалось начать импорт'));
       }
       setJobId(data.jobId);
     } catch (err: any) {
@@ -293,6 +385,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                   disabled={loading}
                   value={listText}
                   onChange={(e) => setListText(e.target.value)}
+                  onPaste={handleListPaste}
                   className="glass-input"
                   style={{ resize: 'vertical', minHeight: 132, lineHeight: 1.55, fontFamily: 'inherit' }}
                   placeholder={LIST_PLACEHOLDER}
@@ -315,6 +408,40 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                 />
               </div>
             )}
+
+            <div className="field">
+              <label className="glass-checkbox" style={{ fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={showCookies}
+                  disabled={loading}
+                  onChange={(e) => setShowCookies(e.target.checked)}
+                />
+                <span className="glass-checkbox-box" aria-hidden="true" />
+                <span className="glass-checkbox-label">Cookies (для Яндекс Музыки)</span>
+                {cookies.trim() && (
+                  <span style={{ marginLeft: 'auto', fontSize: 11, color: 'var(--accent-border)' }}>
+                    заполнено
+                  </span>
+                )}
+              </label>
+              {showCookies && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
+                  <textarea
+                    rows={3}
+                    disabled={loading}
+                    value={cookies}
+                    onChange={(e) => setCookies(e.target.value)}
+                    className="glass-input"
+                    style={{ resize: 'vertical', minHeight: 72, lineHeight: 1.5, fontFamily: 'monospace', fontSize: 12 }}
+                    placeholder="Session_id=...; yandexuid=...; ..."
+                  />
+                  <span style={{ fontSize: 11, color: 'var(--muted-2)' }}>
+                    Cookie нужен только для приватных плейлистов и обхода капчи. Хранится лишь до конца импорта.
+                  </span>
+                </div>
+              )}
+            </div>
 
             <div className="service-badges" aria-label="Поддерживаемые сервисы">
               {SUPPORTED_SERVICES.map((service) => (

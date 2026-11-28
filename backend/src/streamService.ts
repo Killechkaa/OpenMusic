@@ -757,6 +757,24 @@ export async function streamCachedObject(
   });
 }
 
+/** S3 content type must match the real container, not a hardcoded .m4a. */
+function contentTypeForFile(filePath: string): string {
+  switch (path.extname(filePath).toLowerCase()) {
+    case '.mp3':
+      return 'audio/mpeg';
+    case '.m4a':
+    case '.aac':
+      return 'audio/mp4';
+    case '.ogg':
+    case '.opus':
+      return 'audio/ogg';
+    case '.webm':
+      return 'audio/webm';
+    default:
+      return 'audio/mp4';
+  }
+}
+
 async function performDownload(
   meta: StreamTrackMeta,
   key: string
@@ -768,9 +786,11 @@ async function performDownload(
   const workDir = path.join(os.tmpdir(), 'openmusic-stream');
   await fsp.mkdir(workDir, { recursive: true });
 
+  // SoundCloud first: in RU networks YouTube without a proxy/mitigation is
+  // heavily throttled, SoundCloud answers immediately. YouTube stays as backup.
   const attempts = [
-    `ytsearch1:${searchQuery(meta)} Official Audio`,
     `scsearch1:${searchQuery(meta)}`,
+    `ytsearch1:${searchQuery(meta)} Official Audio`,
   ];
 
   let lastError: unknown = null;
@@ -786,8 +806,10 @@ async function performDownload(
       await runYtDlp(
         [
           '-f',
-          'bestaudio[ext=m4a]/bestaudio/best',
+          'bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[acodec=opus]/bestaudio',
           '--no-playlist',
+          '--playlist-items', '1',
+          '--concurrent-fragments', '4',
           '--no-warnings',
           '--no-progress',
           '--ignore-config',
@@ -823,7 +845,7 @@ async function performDownload(
           Bucket: BUCKET_NAME,
           Key: key,
           Body: fs.createReadStream(filePath),
-          ContentType: 'audio/mp4',
+          ContentType: contentTypeForFile(filePath),
           ContentLength: stat.size,
         })
       );

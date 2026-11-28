@@ -107,6 +107,9 @@ export function networkArgs(channel: NetworkChannel, options: NetworkArgOptions 
     '--socket-timeout', String(options.socketTimeout ?? 10),
     '--retries', String(options.retries ?? 2),
     '--no-warnings',
+    '--no-check-certificates',
+    '--geo-bypass',
+    '--concurrent-fragments', '4',
   ];
   if (channel.proxy) args.push('--proxy', channel.proxy);
   if (options.youtube) args.push('--extractor-args', 'youtube:player_client=android,web');

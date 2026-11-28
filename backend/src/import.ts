@@ -15,6 +15,7 @@ import { resolveNetworkChannel, networkArgs, searchCandidates, shortError } from
 import { audioContentType, checkAudioMagicBytes } from './audio.js';
 import { searchTracks, StreamTrack } from './metadataService.js';
 import { buildCacheKey, cacheTrackToS3 } from './streamService.js';
+import { parseTrackLines } from './textParse.js';
 
 const router = Router();
 export const progressRouter = Router();
@@ -102,6 +103,7 @@ interface ImportJob {
   playlist?: any;
   failed: number;
   error?: string;
+  errorCode?: YandexErrorCode;
   createdAt: number;
 }
 
@@ -112,8 +114,26 @@ class InvalidTargetError extends Error {
   status = 400;
 }
 
+type YandexErrorCode = 'YANDEX_AUTH_REQUIRED' | 'YANDEX_CAPTCHA' | 'YANDEX_HTTP_ERROR';
+
 class MetadataError extends Error {
   status = 422;
+  errorCode?: YandexErrorCode;
+
+  constructor(message: string, errorCode?: YandexErrorCode) {
+    super(message);
+    this.errorCode = errorCode;
+  }
+}
+
+function yandexErrorForStatus(status: number): YandexErrorCode {
+  return status === 401 || status === 403 || status === 404
+    ? 'YANDEX_AUTH_REQUIRED'
+    : 'YANDEX_HTTP_ERROR';
+}
+
+function looksLikeCaptcha(body: string): boolean {
+  return /showcaptcha|smartcaptcha|captcha-page|"captcha"/i.test(body.slice(0, 8000));
 }
 
 function cleanText(value: unknown, fallback: string, maxLength = 180): string {
@@ -214,8 +234,15 @@ async function assertPublicUrl(url: URL): Promise<void> {
 }
 
 /** Fetch with a browser UA, a hard 5s timeout, and SSRF re-validation per hop. */
-async function fetchTextSafe(url: URL, accept: string): Promise<string> {
+async function fetchTextSafe(
+  url: URL,
+  accept: string,
+  cookies = '',
+  acceptLanguage = 'ru,en;q=0.9',
+  userAgent = BROWSER_UA
+): Promise<string> {
   let current = new URL(url.toString());
+  const isYandex = /(^|\.)yandex\.(ru|com|net|by|kz)$/i.test(current.hostname);
 
   for (let hop = 0; hop <= 3; hop++) {
     await assertPublicUrl(current);
@@ -225,9 +252,10 @@ async function fetchTextSafe(url: URL, accept: string): Promise<string> {
       const res = await fetch(current, {
         redirect: 'manual',
         headers: {
-          'User-Agent': BROWSER_UA,
+          'User-Agent': userAgent,
           'Accept': accept,
-          'Accept-Language': 'ru,en;q=0.9',
+          'Accept-Language': acceptLanguage,
+          ...(cookies && isYandex ? { 'Cookie': cookies } : {}),
         },
         signal: timer.signal,
       });
@@ -240,7 +268,10 @@ async function fetchTextSafe(url: URL, accept: string): Promise<string> {
       }
 
       if (!res.ok) {
-        throw new MetadataError(`Не удалось открыть страницу (HTTP ${res.status})`);
+        throw new MetadataError(
+          `Не удалось открыть страницу (HTTP ${res.status})`,
+          isYandex ? yandexErrorForStatus(res.status) : undefined
+        );
       }
 
       const declaredLength = Number(res.headers.get('content-length') || 0);
@@ -733,10 +764,15 @@ function yandexArtwork(raw: unknown): string | undefined {
 
 function yandexTrackInfo(track: any, fallbackAlbum = ''): TrackInfo | null {
   if (!track || typeof track !== 'object') return null;
-  const title = cleanMetaText(track.title || track.name || '');
+  const version = cleanMetaText(track.version || '');
+  let title = cleanMetaText(track.title || track.name || '');
+  if (title && version && !title.toLowerCase().includes(version.toLowerCase())) {
+    title = `${title} (${version})`;
+  }
   if (!title) return null;
   const artist = cleanMetaText(
-    track.artists?.[0]?.name || track.artist?.name || track.artist || ''
+    track.artists?.[0]?.name || track.artists?.[0]?.title || track.artist?.name ||
+    track.artist?.title || track.artist || ''
   );
   const durationMs = Number(track.durationMs ?? track.duration_ms ?? 0);
   const duration = Number.isFinite(durationMs) && durationMs > 0
@@ -758,7 +794,10 @@ function extractYandexFromJson(data: any, limit: number): TrackInfo[] {
   const found: TrackInfo[] = [];
   const seen = new Set<string>();
   const push = (track: any, album = '') => {
-    const info = yandexTrackInfo(track, album);
+    const source = track?.data && typeof track.data === 'object'
+      ? track.data
+      : track?.track || track;
+    const info = yandexTrackInfo(source, album);
     if (!info || found.length >= limit) return;
     const key = `${info.artist}::${info.title}`.toLowerCase();
     if (seen.has(key)) return;
@@ -770,27 +809,37 @@ function extractYandexFromJson(data: any, limit: number): TrackInfo[] {
   const albumTitle = cleanMetaText(
     playlist?.title || data?.album?.title || data?.result?.album?.title || ''
   );
-  const tracks = Array.isArray(playlist?.tracks) ? playlist.tracks : [];
-  for (const entry of tracks) push(entry?.track || entry, albumTitle);
+  const playlistItems = Array.isArray(playlist?.tracks)
+    ? playlist.tracks
+    : Array.isArray(playlist?.items)
+      ? playlist.items
+      : [];
+  for (const entry of playlistItems) push(entry?.track || entry?.data || entry, albumTitle);
 
   // Public API answers (`result.tracks`) and flat playlist payloads.
-  for (const list of [data?.result?.tracks, data?.tracks, data?.result?.items]) {
+  for (const list of [
+    data?.result?.tracks,
+    data?.tracks,
+    data?.result?.items,
+    data?.result?.playlist?.items,
+    data?.items,
+  ]) {
     if (!Array.isArray(list)) continue;
-    for (const entry of list) push(entry?.track || entry, albumTitle);
+    for (const entry of list) push(entry?.track || entry?.data || entry, albumTitle);
   }
 
   const volumes = playlist?.volumes || data?.album?.volumes || data?.result?.album?.volumes;
   if (Array.isArray(volumes)) {
     for (const volume of volumes) {
       if (!Array.isArray(volume)) continue;
-      for (const track of volume) push(track, albumTitle);
+      for (const track of volume) push(track?.track || track?.data || track, albumTitle);
     }
   }
 
   if (!found.length) {
     const stack: any[] = [data];
     let guard = 0;
-    while (stack.length && found.length < limit && guard < 5000) {
+    while (stack.length && found.length < limit && guard < 20000) {
       const node = stack.pop();
       guard += 1;
       if (!node || typeof node !== 'object') continue;
@@ -798,10 +847,118 @@ function extractYandexFromJson(data: any, limit: number): TrackInfo[] {
         for (const entry of node) stack.push(entry);
         continue;
       }
-      if (node.durationMs && Array.isArray(node.artists)) push(node, albumTitle);
+      const candidate = node.data && typeof node.data === 'object' ? node.data : node;
+      // New Yandex web/Next.js serialises tracks as `{ title, artists: [{ name | title }] }`
+      // and may omit `durationMs`, so do not require a duration to recognise one.
+      const hasTitle = typeof candidate.title === 'string' || typeof candidate.name === 'string';
+      const artists = Array.isArray(candidate.artists) ? candidate.artists : null;
+      const hasArtist = artists?.some(
+        (a: any) => a && (typeof a.name === 'string' || typeof a.title === 'string')
+      ) || typeof candidate.artist === 'string'
+        || (candidate.artist && (typeof candidate.artist.name === 'string' || typeof candidate.artist.title === 'string'));
+      const isContainer = Array.isArray(candidate.tracks) || Array.isArray(candidate.volumes);
+      if (hasTitle && hasArtist && !isContainer) {
+        push(candidate, albumTitle);
+      }
       for (const value of Object.values(node)) {
         if (value && typeof value === 'object') stack.push(value);
       }
+    }
+  }
+
+  return found.slice(0, limit);
+}
+
+/** Returns the JSON literal starting at `start` (skipping whitespace), using a
+ * bracket stack that is aware of strings and escape sequences. */
+function extractBalancedJson(source: string, start: number): string | null {
+  let index = start;
+  while (index < source.length && /\s/.test(source[index])) index++;
+  const open = source[index];
+  if (open !== '[' && open !== '{') return null;
+
+  const stack: string[] = [open];
+  let inString = false;
+  let escaped = false;
+
+  for (let i = index + 1; i < source.length; i++) {
+    const ch = source[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '[' || ch === '{') {
+      stack.push(ch);
+      continue;
+    }
+    if (ch === ']' || ch === '}') {
+      const expected = ch === ']' ? '[' : '{';
+      if (stack.pop() !== expected) return null;
+      if (!stack.length) return source.slice(index, i + 1);
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Last-resort parse for Yandex React markup (`data-item-id` rows) and inline
+ * JSON blobs that do not sit inside a known state container.
+ */
+function extractYandexFromMarkup(html: string, limit: number): TrackInfo[] {
+  const found: TrackInfo[] = [];
+  const seen = new Set<string>();
+  const push = (title: string, artist: string) => {
+    const info: TrackInfo = {
+      title: cleanMetaText(title),
+      artist: cleanMetaText(artist) || 'Неизвестный исполнитель',
+    };
+    if (!info.title || found.length >= limit) return;
+    const key = `${info.artist}::${info.title}`.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    found.push(info);
+  };
+
+  for (const block of html.split(/data-item-id=["']?/i).slice(1)) {
+    if (found.length >= limit) break;
+    const chunk = block.slice(0, 4000);
+    const title = chunk.match(
+      /class=["'][^"']*(?:d-track__title|track__title)[^"']*["'][^>]*>([\s\S]{1,200}?)<\//i
+    ) || chunk.match(/class=["'][^"']*title[^"']*["'][^>]*>([\s\S]{1,200}?)<\//i);
+    const artist = chunk.match(
+      /class=["'][^"']*(?:d-track__artists?|track__artists?)[^"']*["'][^>]*>([\s\S]{1,300}?)<\//i
+    );
+    if (title && artist) {
+      push(
+        decodeHtml(title[1].replace(/<[^>]+>/g, ' ')),
+        decodeHtml(artist[1].replace(/<[^>]+>/g, ' '))
+      );
+    }
+  }
+  if (found.length) return found;
+
+  const text = html.replace(/\\u002F/gi, '/').replace(/\\"/g, '"');
+  const titleFirst =
+    /"(?:title|name)"\s*:\s*"((?:\\.|[^"\\]){2,180})"[\s\S]{0,400}?"artists"\s*:\s*\[\s*\{[^\]]{0,160}?"name"\s*:\s*"((?:\\.|[^"\\]){2,180})"/gi;
+  const artistFirst =
+    /"artists"\s*:\s*\[\s*\{[^\]]{0,160}?"name"\s*:\s*"((?:\\.|[^"\\]){2,180})"[\s\S]{0,400}?"(?:title|name)"\s*:\s*"((?:\\.|[^"\\]){2,180})"/gi;
+
+  let hit: RegExpExecArray | null;
+  while ((hit = titleFirst.exec(text)) !== null) {
+    push(decodeJsonString(hit[1]), decodeJsonString(hit[2]));
+    if (found.length >= limit) break;
+  }
+  if (found.length < limit) {
+    while ((hit = artistFirst.exec(text)) !== null) {
+      push(decodeJsonString(hit[2]), decodeJsonString(hit[1]));
+      if (found.length >= limit) break;
     }
   }
 
@@ -835,10 +992,20 @@ function extractYandexFromHtml(html: string, limit: number): TrackInfo[] {
     } catch {}
   }
 
+  for (const match of html.matchAll(/__STATE_PATCHES__\s*=\s*/g)) {
+    const literal = extractBalancedJson(html, (match.index ?? 0) + match[0].length);
+    if (!literal) continue;
+    try {
+      const patches = JSON.parse(literal.replace(/\\u002F/gi, '/'));
+      const tracks = extractYandexFromJson(patches, limit);
+      if (tracks.length) return tracks;
+    } catch {}
+  }
+
   const flight = extractYandexFromNextFlight(html, limit);
   if (flight.length) return flight;
 
-  return [];
+  return extractYandexFromMarkup(html, limit);
 }
 
 /**
@@ -849,45 +1016,92 @@ function extractYandexFromHtml(html: string, limit: number): TrackInfo[] {
 function extractYandexFromNextFlight(html: string, limit: number): TrackInfo[] {
   const found: TrackInfo[] = [];
   const seen = new Set<string>();
-  const push = (title: string, artist: string) => {
-    const info: TrackInfo = {
-      title: cleanMetaText(title),
-      artist: cleanMetaText(artist) || 'Неизвестный исполнитель',
-    };
-    if (!info.title || found.length >= limit) return;
+  const add = (info: TrackInfo | null | undefined) => {
+    if (!info || !info.title || found.length >= limit) return;
     const key = `${info.artist}::${info.title}`.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
     found.push(info);
   };
+  const addText = (title: string, artist: string) => {
+    const clean = cleanMetaText(title);
+    if (!clean) return;
+    add({
+      title: clean,
+      artist: cleanMetaText(artist) || 'Неизвестный исполнитель',
+    });
+  };
+
+  const payloads: string[] = [];
+  for (const match of html.matchAll(/self\.__next_f\.push\(\s*\[\s*\d*\s*,\s*"((?:\\[\s\S]|[^"\\])*)"\s*\]\s*\)/g)) {
+    try {
+      payloads.push(JSON.parse(`"${match[1]}"`));
+    } catch {}
+  }
+  if (!payloads.length) return found;
+
+  const consume = (raw: string) => {
+    if (found.length >= limit) return;
+    const trimmed = raw.trim();
+    // RSC flight rows are prefixed with a hex id, e.g. `1a:[...]` or `3:{"title":...}`.
+    const row = trimmed.match(/^[0-9a-f]+:([\[{])/i);
+    const body = row ? trimmed.slice(trimmed.indexOf(':') + 1) : trimmed;
+    if (!body || (body[0] !== '{' && body[0] !== '[')) return;
+    try {
+      const parsed = JSON.parse(body);
+      for (const track of extractYandexFromJson(parsed, limit - found.length)) add(track);
+    } catch {}
+  };
+
+  for (const payload of payloads) {
+    consume(payload);
+    for (const line of payload.split(/\r?\n/)) consume(line);
+  }
+
+  // Regex over the reassembled (and possibly double-escaped) stream.
+  const joined = payloads.join('');
+  const variants = new Set<string>();
+  variants.add(joined);
+  const once = joined.replace(/\\u002F/gi, '/').replace(/\\"/g, '"');
+  variants.add(once);
+  variants.add(once.replace(/\\\\"/g, '"').replace(/\\\\/g, '\\'));
 
   const patterns = [
-    /"(?:title|name)"\s*:\s*"((?:\\.|[^"\\]){2,180})"[\s\S]{0,400}?"artists"\s*:\s*\[\s*\{[^\]]{0,160}?"name"\s*:\s*"((?:\\.|[^"\\]){2,180})"/gi,
+    /"(?:title|name)"\s*:\s*"((?:\\.|[^"\\]){2,180})"[\s\S]{0,400}?"artists"\s*:\s*\[\s*\{[^\]]{0,200}?"(?:name|title)"\s*:\s*"((?:\\.|[^"\\]){2,180})"/gi,
     /"(?:title|name)"\s*:\s*"((?:\\.|[^"\\]){2,180})"[\s\S]{0,400}?"artists"\s*:\s*\[\s*"((?:\\.|[^"\\]){2,180})"/gi,
     /"title"\s*:\s*"((?:\\.|[^"\\]){2,180})"[\s\S]{0,400}?"artist"\s*:\s*"((?:\\.|[^"\\]){2,180})"/gi,
+    /"track"\s*:\s*\{[^}]{0,400}?"title"\s*:\s*"((?:\\.|[^"\\]){2,180})"[\s\S]{0,400}?"artists"\s*:\s*\[\s*\{[^\]]{0,200}?"(?:name|title)"\s*:\s*"((?:\\.|[^"\\]){2,180})"/gi,
   ];
 
-  for (const match of html.matchAll(/self\.__next_f\.push\(\s*\[\s*\d*\s*,\s*"((?:\\[\s\S]|[^"\\])*)"\s*\]\s*\)/g)) {
-    let payload: string;
-    try {
-      payload = JSON.parse(`"${match[1]}"`);
-    } catch {
-      continue;
-    }
-
-    try {
-      const parsed = JSON.parse(payload);
-      const tracks = extractYandexFromJson(parsed, limit);
-      if (tracks.length) return tracks;
-    } catch {}
-
-    const text = payload.replace(/\\u002F/gi, '/').replace(/\\"/g, '"');
+  for (const text of variants) {
+    if (found.length >= limit) return found.slice(0, limit);
     for (const pattern of patterns) {
       let hit: RegExpExecArray | null;
       while ((hit = pattern.exec(text)) !== null) {
-        push(decodeJsonString(hit[1]), decodeJsonString(hit[2]));
-        if (found.length >= limit) return found;
+        addText(decodeJsonString(hit[1]), decodeJsonString(hit[2]));
+        if (found.length >= limit) return found.slice(0, limit);
       }
+    }
+  }
+
+  // Last resort: pull balanced JSON objects around every `"title"`/`"name"` key.
+  // This catches objects nested inside RSC rows that are not valid JSON as a whole.
+  const marker = /"(?:title|name)"\s*:/g;
+  let attempts = 0;
+  for (const scanText of variants) {
+    if (found.length >= limit) break;
+    marker.lastIndex = 0;
+    let hit: RegExpExecArray | null;
+    while ((hit = marker.exec(scanText)) !== null && found.length < limit && attempts < 5000) {
+      const open = scanText.lastIndexOf('{', hit.index);
+      if (open < 0) continue;
+      const literal = extractBalancedJson(scanText, open);
+      if (!literal || literal.length > 20000) continue;
+      attempts += 1;
+      try {
+        for (const track of extractYandexFromJson(JSON.parse(literal), limit - found.length)) add(track);
+      } catch {}
+      marker.lastIndex = open + literal.length;
     }
   }
 
@@ -957,7 +1171,17 @@ function requestYandexOnce(
   });
 }
 
-async function fetchYandexJson(url: URL, extraHeaders: Record<string, string> = {}): Promise<string> {
+function isYandexHost(host: string): boolean {
+  const normalized = host.toLowerCase();
+  return normalized === 'yandex.ru' || normalized.endsWith('.yandex.ru')
+    || normalized === 'yandex.net' || normalized.endsWith('.yandex.net');
+}
+
+async function fetchYandexJson(
+  url: URL,
+  extraHeaders: Record<string, string> = {},
+  cookies = ''
+): Promise<string> {
   let current = new URL(url.toString());
 
   for (let hop = 0; hop <= 3; hop++) {
@@ -965,17 +1189,24 @@ async function fetchYandexJson(url: URL, extraHeaders: Record<string, string> = 
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     try {
+      const headers = { ...extraHeaders };
+      if (cookies && isYandexHost(current.hostname)) headers.Cookie = cookies;
+
       const timeout = new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error('yandex-timeout')), PAGE_FETCH_TIMEOUT_MS);
       });
-      const res = await Promise.race([requestYandexOnce(current, extraHeaders), timeout]);
+      const res = await Promise.race([requestYandexOnce(current, headers), timeout]);
 
       if (REDIRECT_CODES.has(res.status) && res.location) {
         current = new URL(res.location, current);
         continue;
       }
       if (res.status < 200 || res.status >= 300) {
-        throw new MetadataError(`Яндекс Музыка ответила HTTP ${res.status}`);
+        const code = looksLikeCaptcha(res.body) ? 'YANDEX_CAPTCHA' : yandexErrorForStatus(res.status);
+        throw new MetadataError(`Яндекс Музыка ответила HTTP ${res.status}`, code);
+      }
+      if (looksLikeCaptcha(res.body)) {
+        throw new MetadataError('Яндекс Музыка требует проверки капчи', 'YANDEX_CAPTCHA');
       }
       return res.body;
     } catch (err) {
@@ -992,31 +1223,35 @@ async function fetchYandexJson(url: URL, extraHeaders: Record<string, string> = 
   throw new MetadataError('Слишком много перенаправлений');
 }
 
-async function fetchYandexCollection(url: URL): Promise<{ title: string; items: TrackInfo[] }> {
+function logYandexHtmlDiagnostics(html: string): void {
+  if (html.length <= 50 * 1024) return;
+  const title = readTitleTag(html).replace(/\s+/g, ' ').trim().slice(0, 160);
+  console.error(
+    `[Import] Yandex HTML diagnostics: ${html.length} bytes, title="${title}", ` +
+    `__next_f=${html.includes('__next_f')}, __NEXT_DATA__=${html.includes('__NEXT_DATA__')}, ` +
+    `captcha=${/captcha/i.test(html)}, passport=${/passport/i.test(html)}`
+  );
+}
+
+async function fetchYandexCollection(url: URL, cookies = ''): Promise<{ title: string; items: TrackInfo[] }> {
   const limit = MAX_PLAYLIST_TRACKS;
-  let handler: URL | null = null;
   let uuid = '';
-  const playlistMatch = url.pathname.match(/\/users\/([^/]+)\/playlists\/(\d+)/i);
   const albumMatch = url.pathname.match(/\/album\/(\d+)/i);
   // New share links: /playlists/lk.f9a9dc25-...
   const uuidMatch = url.pathname.match(/^\/playlists\/([^/?#]+)/i);
 
-  if (playlistMatch) {
-    handler = new URL('https://music.yandex.ru/handlers/playlist.jsx');
-    handler.searchParams.set('owner', decodeURIComponent(playlistMatch[1]));
-    handler.searchParams.set('kinds', playlistMatch[2]);
-    handler.searchParams.set('lang', 'ru');
-  } else if (albumMatch) {
-    handler = new URL('https://music.yandex.ru/handlers/album.jsx');
-    handler.searchParams.set('albumId', albumMatch[1]);
-    handler.searchParams.set('lang', 'ru');
+  let albumHandler: URL | null = null;
+  if (albumMatch) {
+    albumHandler = new URL('https://music.yandex.ru/handlers/album.jsx');
+    albumHandler.searchParams.set('albumId', albumMatch[1]);
+    albumHandler.searchParams.set('lang', 'ru');
   } else if (uuidMatch) {
     uuid = decodeURIComponent(uuidMatch[1]).replace(/\/+$/, '');
   }
 
-  if (handler) {
+  if (albumHandler) {
     try {
-      const data = JSON.parse(await fetchYandexJson(handler));
+      const data = JSON.parse(await fetchYandexJson(albumHandler, {}, cookies));
       const items = extractYandexFromJson(data, limit);
       if (items.length) {
         const title = cleanMetaText(
@@ -1025,35 +1260,56 @@ async function fetchYandexCollection(url: URL): Promise<{ title: string; items: 
         return { title: title || 'Яндекс Музыка', items };
       }
     } catch (err) {
-      console.warn('[Import] Yandex handler failed:', shortError(err));
+      console.warn('[Import] Yandex album handler failed:', shortError(err));
     }
   }
 
   if (uuid) {
-    const encoded = encodeURIComponent(uuid);
-    const pageUrl = new URL(`https://music.yandex.ru/playlists/${encoded}`);
+    const bareId = uuid.replace(/^lk\./i, '');
+    // `lk.<uuid>` share links work only with the prefix, plain UUIDs only without it.
+    const ids = Array.from(new Set([uuid, bareId].filter(Boolean)));
+    const pageUrl = new URL(`https://music.yandex.ru/playlists/${encodeURIComponent(uuid)}`);
+    // The web client only accepts playlist requests that look like they came from it.
+    const webHeaders: Record<string, string> = {
+      'Accept': 'application/json',
+      'Accept-Language': 'ru-RU,ru;q=0.9',
+      'Origin': 'https://music.yandex.ru',
+      'Referer': `https://music.yandex.ru/playlists/${uuid}`,
+      'X-Yandex-Music-Client': 'YandexMusicWeb/1.0.0',
+      'X-Retpath-Y': `https://music.yandex.ru/playlists/${uuid}`,
+    };
 
-    const jsonEndpoints: Array<{ url: URL; headers: Record<string, string> }> = [
-      {
-        url: new URL(`https://api.music.yandex.net/playlists/${encoded}`),
-        headers: { 'X-Yandex-Music-Client': 'YandexMusicAndroid/24023621' },
-      },
-      {
-        url: new URL(`https://music.yandex.net/playlists/${encoded}`),
-        headers: { 'X-Yandex-Music-Client': 'YandexMusicAndroid/24023621' },
-      },
-      {
-        url: new URL('https://music.yandex.ru/handlers/playlist.jsx?lang=ru&uuid=' + encodeURIComponent(uuid)),
-        headers: {
-          'Referer': pageUrl.toString(),
-          'X-Retpath-Y': pageUrl.toString(),
-        },
-      },
-    ];
+    // Step A: universal web API playlist lookup by UUID.
+    for (const id of ids) {
+      for (const host of ['api.music.yandex.net', 'api.music.yandex.ru']) {
+        const endpoint = new URL(`https://${host}/playlists/${encodeURIComponent(id)}`);
+        try {
+          const data = JSON.parse(await fetchYandexJson(endpoint, webHeaders, cookies));
+          const items = extractYandexFromJson(data, limit);
+          if (items.length) {
+            const title = cleanMetaText(
+              data?.result?.title || data?.playlist?.title || data?.title || ''
+            );
+            return { title: title || 'Яндекс Музыка', items };
+          }
+          console.error(`[Import] Yandex web playlist API returned no tracks: ${endpoint.href}`);
+        } catch (err) {
+          console.error(
+            `[Import] Yandex web playlist API failed: ${endpoint.href} ->`,
+            (err as any)?.message || shortError(err)
+          );
+        }
+      }
+    }
 
-    for (const endpoint of jsonEndpoints) {
+    // Legacy Android client lookup (kept as an extra fallback for public playlists).
+    for (const id of ids) {
+      const endpoint = new URL(`https://api.music.yandex.net/playlists/${encodeURIComponent(id)}`);
       try {
-        const data = JSON.parse(await fetchYandexJson(endpoint.url, endpoint.headers));
+        const data = JSON.parse(await fetchYandexJson(endpoint, {
+          'X-Yandex-Music-Client': 'YandexMusicAndroid/24023621',
+          'Accept': 'application/json',
+        }, cookies));
         const items = extractYandexFromJson(data, limit);
         if (items.length) {
           const title = cleanMetaText(
@@ -1061,20 +1317,106 @@ async function fetchYandexCollection(url: URL): Promise<{ title: string; items: 
           );
           return { title: title || 'Яндекс Музыка', items };
         }
+        console.error(`[Import] Yandex playlist API returned no tracks: ${endpoint.href}`);
       } catch (err) {
-        console.warn('[Import] Yandex uuid endpoint failed:', shortError(err));
+        console.error(
+          `[Import] Yandex playlist API failed: ${endpoint.href} ->`,
+          (err as any)?.message || shortError(err)
+        );
       }
     }
 
+    // The new web client streams tracks separately from HTML, so the page is only
+    // useful for its title/uid hints here.
+    let html = '';
+    let pageTitle = '';
     try {
-      const html = await fetchTextSafe(pageUrl, 'text/html,application/xhtml+xml');
+      html = await fetchTextSafe(
+        pageUrl,
+        'text/html,application/xhtml+xml',
+        cookies,
+        'ru-RU,ru;q=0.9'
+      );
       const items = extractYandexFromHtml(html, limit);
       if (items.length) {
         const rawTitle = readMeta(html, ['og:title', 'twitter:title', 'title']) || readTitleTag(html);
         return { title: cleanMetaText(rawTitle) || 'Яндекс Музыка', items };
       }
+      pageTitle = readMeta(html, ['og:title', 'twitter:title', 'title']) || readTitleTag(html);
+      console.error(
+        `[Import] Yandex playlist page contained no tracks: ${pageUrl.href} (${html.length} bytes)`
+      );
+      logYandexHtmlDiagnostics(html);
     } catch (err) {
-      console.warn('[Import] Yandex uuid page failed:', shortError(err));
+      console.error(
+        `[Import] Yandex playlist page failed: ${pageUrl.href} ->`,
+        (err as any)?.message || shortError(err)
+      );
+    }
+
+    // Step B: resolve the owner and fetch the "Мне нравится" system playlist (kind=3).
+    const pageWantsLiked = /мне\s+нравится/i.test(pageTitle) || /мне\s+нравится/i.test(html);
+    if (pageWantsLiked) {
+      console.error('[Import] Yandex playlist page looks like "Мне нравится", trying kind=3');
+    }
+    let uid = '';
+    for (const host of ['api.music.yandex.net', 'api.music.yandex.ru']) {
+      const statusUrl = new URL(`https://${host}/account/status`);
+      try {
+        const data = JSON.parse(await fetchYandexJson(statusUrl, webHeaders, cookies));
+        const candidate = data?.result?.account?.uid ?? data?.result?.uid ?? data?.account?.uid;
+        if (candidate != null && /^\d+$/.test(String(candidate))) {
+          uid = String(candidate);
+          break;
+        }
+      } catch (err) {
+        console.error(
+          `[Import] Yandex account status failed: ${statusUrl.href} ->`,
+          (err as any)?.message || shortError(err)
+        );
+      }
+    }
+    if (!uid) {
+      const match = html.match(/"uid"\s*:\s*(\d+)/);
+      if (match) uid = match[1];
+    }
+
+    // Nothing above returned tracks, so the UUID is not publicly resolvable:
+    // kind=3 is the user's system "Мне нравится" playlist.
+    if (uid) {
+      for (const client of ['YandexMusicAndroid/24023621', 'YandexMusicWeb/1.0.0']) {
+        const likedUrl = new URL(
+          `https://api.music.yandex.net/users/${encodeURIComponent(uid)}/playlists/3`
+        );
+        try {
+          const data = JSON.parse(await fetchYandexJson(likedUrl, {
+            ...webHeaders,
+            'X-Yandex-Music-Client': client,
+          }, cookies));
+          const items = extractYandexFromJson(data, limit);
+          if (items.length) {
+            const title = cleanMetaText(
+              data?.result?.title || data?.result?.playlist?.title || data?.playlist?.title || ''
+            );
+            return { title: title || 'Мне нравится', items };
+          }
+          console.error(`[Import] Yandex liked playlist API returned no tracks: ${likedUrl.href}`);
+        } catch (err) {
+          console.error(
+            `[Import] Yandex liked playlist API failed: ${likedUrl.href} ->`,
+            (err as any)?.message || shortError(err)
+          );
+        }
+      }
+    }
+
+    // Step C: without cookies (or with a passport-only page) Yandex hides the tracks.
+    const passportOnly = /passport\.yandex/i.test(html) || /passport/i.test(html);
+    if (!cookies || passportOnly) {
+      throw new MetadataError(
+        'Яндекс Музыка требует авторизации: передайте cookies из браузера',
+        'YANDEX_AUTH_REQUIRED'
+      );
     }
 
     throw new MetadataError('Не удалось получить треки Яндекс Музыки');
@@ -1083,6 +1425,7 @@ async function fetchYandexCollection(url: URL): Promise<{ title: string; items: 
   const html = await fetchTextSafe(url, 'text/html,application/xhtml+xml');
   const items = extractYandexFromHtml(html, limit);
   if (!items.length) {
+    logYandexHtmlDiagnostics(html);
     throw new MetadataError('Не удалось получить треки Яндекс Музыки');
   }
   const rawTitle = readMeta(html, ['og:title', 'twitter:title', 'title']) || readTitleTag(html);
@@ -1093,38 +1436,7 @@ function pad2(value: number): string {
   return String(value).padStart(2, '0');
 }
 
-/**
- * Parse a pasted multi-line list in the `Исполнитель - Название` /
- * `Исполнитель — Название` format (numbering like `1. ` is stripped).
- */
-function parseTrackLines(text: string, limit: number): TrackInfo[] {
-  const found: TrackInfo[] = [];
-  const seen = new Set<string>();
-
-  for (const rawLine of text.split(/\r?\n/)) {
-    if (found.length >= limit) break;
-
-    let line = rawLine.replace(/\u00a0/g, ' ').trim();
-    if (!line) continue;
-    line = line.replace(/^(?:\d{1,3}[.)\]]|[-*•·])\s+/, '').trim();
-    if (!line || /^https?:\/\//i.test(line)) continue;
-
-    const match = line.match(/^(.{1,180}?)\s+[-\u2013\u2014]\s+(.{1,180})$/);
-    const artist = match ? match[1].trim() : 'Неизвестный исполнитель';
-    const title = (match ? match[2] : line).trim();
-    if (!title) continue;
-
-    const key = `${artist}::${title}`.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-
-    found.push({ title: title.slice(0, 180), artist: artist.slice(0, 180) });
-  }
-
-  return found;
-}
-
-async function buildImportPlan(query: string): Promise<ImportPlan> {
+async function buildImportPlan(query: string, cookies = ''): Promise<ImportPlan> {
   // Pasted multi-line track list: build a collection plan straight away.
   const lines = query.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   if (lines.length > 1) {
@@ -1162,10 +1474,13 @@ async function buildImportPlan(query: string): Promise<ImportPlan> {
 
   // Yandex Music exposes full collections through its own JSON handlers.
   if (
-    (hostMatches(host, 'music.yandex.ru') || hostMatches(host, 'music.yandex.com')) &&
+    (hostMatches(host, 'music.yandex.ru') ||
+      hostMatches(host, 'music.yandex.com') ||
+      hostMatches(host, 'music.yandex.by') ||
+      hostMatches(host, 'music.yandex.kz')) &&
     isCollectionUrl(url)
   ) {
-    const collection = await fetchYandexCollection(url);
+    const collection = await fetchYandexCollection(url, cookies);
     const items: WorkItem[] = collection.items.slice(0, MAX_PLAYLIST_TRACKS).map((info) => ({
       target: `ytsearch1:${`${info.artist} - ${info.title}`.slice(0, 300)}`,
       sourceUrl,
@@ -1300,31 +1615,38 @@ function pickStreamMatch(base: TrackInfo, results: StreamTrack[]): StreamTrack |
 
 async function enrichPlanItems(
   items: WorkItem[],
-  onProgress?: (done: number, total: number) => void
+  onProgress?: (done: number, total: number) => void,
+  onItem?: (info: TrackInfo, index: number) => void
 ): Promise<TrackInfo[]> {
   const infos: TrackInfo[] = [];
 
   for (let start = 0; start < items.length; start += 10) {
     const batch = items.slice(start, start + 10);
-    const batchInfos = await Promise.all(batch.map(async (item) => {
+    const batchInfos = await Promise.all(batch.map(async (item, offset) => {
       const base = workItemInfo(item);
       const hasDuration = typeof base.duration === 'number' && base.duration > 0;
-      if (base.artwork && hasDuration) return base;
-      try {
-        const query = `${base.artist} - ${base.title}`.slice(0, 240);
-        const results = await searchTracks(query, 3);
-        const match = pickStreamMatch(base, results);
-        if (!match) return base;
-        return {
-          title: base.title || match.title,
-          artist: base.artist && base.artist !== 'Неизвестный исполнитель' ? base.artist : match.artist,
-          duration: hasDuration ? base.duration : match.duration || undefined,
-          artwork: base.artwork || match.coverUrl || undefined,
-          album: base.album || match.album || undefined,
-        } satisfies TrackInfo;
-      } catch {
-        return base;
-      }
+      const info = await (async (): Promise<TrackInfo> => {
+        if (base.artwork && hasDuration) return base;
+        try {
+          const query = `${base.artist} - ${base.title}`.slice(0, 240);
+          const results = await searchTracks(query, 3);
+          const match = pickStreamMatch(base, results);
+          if (!match) return base;
+          return {
+            title: base.title || match.title,
+            artist: base.artist && base.artist !== 'Неизвестный исполнитель' ? base.artist : match.artist,
+            duration: hasDuration ? base.duration : match.duration || undefined,
+            artwork: base.artwork || match.coverUrl || undefined,
+            album: base.album || match.album || undefined,
+          } satisfies TrackInfo;
+        } catch {
+          return base;
+        }
+      })();
+      // Hand the finished track over right away: the library list and the audio
+      // warm queue do not wait for the rest of the playlist.
+      onItem?.(info, start + offset);
+      return info;
     }));
     infos.push(...batchInfos);
     onProgress?.(Math.min(start + batch.length, items.length), items.length);
@@ -1365,27 +1687,40 @@ function saveStreamImportTrack(info: TrackInfo, item: WorkItem, userId: string):
   return track;
 }
 
-async function warmStreamAudio(items: WorkItem[]): Promise<void> {
-  const queue = items.map((item) => workItemInfo(item));
-  const worker = async () => {
-    while (queue.length) {
-      const info = queue.shift()!;
-      try {
-        await cacheTrackToS3({
-          artist: info.artist,
-          title: info.title,
-          duration: info.duration,
-          coverUrl: info.artwork,
-          album: info.album,
-        });
-      } catch (err: any) {
-        console.warn(`[Import] Audio warm failed for ${info.artist} - ${info.title}:`, shortError(err));
-      }
+const WARM_CONCURRENCY = 4;
+const warmQueue: Array<() => Promise<void>> = [];
+let warmActive = 0;
+
+function pumpWarmQueue(): void {
+  while (warmActive < WARM_CONCURRENCY && warmQueue.length) {
+    const task = warmQueue.shift()!;
+    warmActive += 1;
+    void task()
+      .catch(() => undefined)
+      .finally(() => {
+        warmActive -= 1;
+        pumpWarmQueue();
+      });
+  }
+}
+
+/** Queue one audio cache job. The queue is FIFO, so the first playlist tracks
+ * start downloading before later ones and become playable within seconds. */
+function enqueueWarmAudio(info: TrackInfo): void {
+  warmQueue.push(async () => {
+    try {
+      await cacheTrackToS3({
+        artist: info.artist,
+        title: info.title,
+        duration: info.duration,
+        coverUrl: info.artwork,
+        album: info.album,
+      });
+    } catch (err: any) {
+      console.warn(`[Import] Audio warm failed for ${info.artist} - ${info.title}:`, shortError(err));
     }
-  };
-  await Promise.all(
-    Array.from({ length: Math.min(3, queue.length) }, () => worker())
-  );
+  });
+  pumpWarmQueue();
 }
 
 async function fetchMetadata(target: string): Promise<any> {
@@ -1413,6 +1748,9 @@ async function fetchMetadata(target: string): Promise<any> {
     timer.clear();
   }
 }
+
+/** Containers Chromium/Electron can play as-is, so no re-encode is needed. */
+const PLAYBACK_AUDIO_EXTS = new Set(['mp3', 'm4a', 'aac', 'opus', 'ogg', 'webm']);
 
 async function downloadAndPersistTrack(
   item: WorkItem,
@@ -1478,8 +1816,10 @@ async function downloadAndPersistTrack(
         await ytdlp.execPromise(
           [
             attempt.target,
-            '-f', 'bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[acodec=aac]',
+            '-f', 'bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[acodec=opus]/bestaudio',
             '--no-playlist',
+            '--playlist-items', '1',
+            '--no-progress',
             ...networkArgs(channel, { youtube: attempt.kind === 'youtube' }),
             '-o', outputTemplate,
           ],
@@ -1490,12 +1830,11 @@ async function downloadAndPersistTrack(
           (name) => name.startsWith(`${prefix}.`) && !name.endsWith('.part')
         );
         downloadedFiles.push(...files);
-        const found = files.find((name) => {
-          const ext = path.extname(name).slice(1).toLowerCase();
-          return ext === 'mp3' || ext === 'm4a';
-        });
+        const found = files.find((name) =>
+          PLAYBACK_AUDIO_EXTS.has(path.extname(name).slice(1).toLowerCase())
+        );
         if (found) fileName = found;
-        else throw new Error('нет MP3/M4A в ответе');
+        else throw new Error('нет пригодного для браузера аудио в ответе');
       } catch (err: any) {
         const reason = shortError(err);
         failures.push(`${attempt.label}: ${reason}`);
@@ -1510,8 +1849,8 @@ async function downloadAndPersistTrack(
     }
 
     const ext = path.extname(fileName).slice(1).toLowerCase();
-    if (ext !== 'mp3' && ext !== 'm4a') {
-      throw new Error('Доступен только аудиопоток MP3 или M4A');
+    if (!PLAYBACK_AUDIO_EXTS.has(ext)) {
+      throw new Error('Доступен только аудиопоток, который играет браузер (M4A/MP3/Opus/WebM)');
     }
 
     const filePath = path.join(tempDir, fileName);
@@ -1604,6 +1943,7 @@ progressRouter.get('/:id', authenticateToken, (req: AuthRequest, res: Response) 
     failed: job.failed,
     playlist: job.playlist,
     error: job.error,
+    errorCode: job.errorCode,
   });
 });
 
@@ -1613,6 +1953,7 @@ progressRouter.get('/:id', authenticateToken, (req: AuthRequest, res: Response) 
 
 router.post('/import', authenticateToken, importLimiter, async (req: AuthRequest, res: Response) => {
   const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+  const cookies = typeof req.body?.cookies === 'string' ? req.body.cookies.trim().slice(0, 8000) : '';
   const isTrackList = query.includes('\n');
   if (query.length < 3 || query.length > (isTrackList ? 20_000 : 300)) {
     return res.status(400).json({
@@ -1643,7 +1984,7 @@ router.post('/import', authenticateToken, importLimiter, async (req: AuthRequest
 
   void (async () => {
     try {
-      const plan = await buildImportPlan(query);
+      const plan = await buildImportPlan(query, cookies);
       const collectionWord = plan.kind === 'list' ? 'Список' : 'Альбом';
       job.total = plan.items.length;
       job.stage = 'download';
@@ -1656,18 +1997,49 @@ router.post('/import', authenticateToken, importLimiter, async (req: AuthRequest
       // Collections are saved instantly as stream tracks: metadata is enriched
       // in parallel batches, while audio caching continues in the background.
       if (plan.items.length > 1 || plan.kind === 'list') {
-        const infos = await enrichPlanItems(plan.items, (done, total) => {
-          setProgress(job, {
-            current: done,
-            message: plan.playlistTitle
-              ? `${collectionWord} «${plan.playlistTitle}» · ${done} из ${total} треков`
-              : `Обогащаем метаданные · ${done} из ${total}`,
-          });
-        });
+        const savedIds = new Set<string>();
+        const warmed = new Set<string>();
 
-        job.tracks = infos.map((info, index) =>
-          saveStreamImportTrack(info, plan.items[index], job.userId)
+        const saveItem = (info: TrackInfo, index: number) => {
+          const item = plan.items[index];
+          if (!item) return undefined;
+          const track = saveStreamImportTrack(info, item, job.userId);
+          if (track && !savedIds.has(track.id)) {
+            savedIds.add(track.id);
+            job.tracks.push(track);
+          }
+          const warmKey = `${info.artist}::${info.title}`.toLowerCase();
+          if (!warmed.has(warmKey)) {
+            warmed.add(warmKey);
+            enqueueWarmAudio(info);
+          }
+          // Report every finished track immediately instead of at the very end.
+          setProgress(job, {
+            current: job.tracks.length,
+            message: plan.playlistTitle
+              ? `${collectionWord} «${plan.playlistTitle}» · готово ${job.tracks.length} из ${plan.items.length}`
+              : `Треки готовы: ${job.tracks.length} из ${plan.items.length}`,
+          });
+          return track;
+        };
+
+        const infos = await enrichPlanItems(
+          plan.items,
+          (done, total) => {
+            setProgress(job, {
+              current: done,
+              message: plan.playlistTitle
+                ? `${collectionWord} «${plan.playlistTitle}» · ${done} из ${total} треков`
+                : `Обогащаем метаданные · ${done} из ${total}`,
+            });
+          },
+          saveItem
         );
+
+        // Final pass keeps the original playlist order (saves are idempotent).
+        job.tracks = infos
+          .map((info, index) => saveItem(info, index))
+          .filter((track): track is any => Boolean(track));
 
         if (plan.playlistTitle && job.tracks.length > 0) {
           const playlist = {
@@ -1687,26 +2059,38 @@ router.post('/import', authenticateToken, importLimiter, async (req: AuthRequest
           message: `Импортировано ${job.tracks.length} треков`,
         });
 
-        void warmStreamAudio(plan.items);
         return;
       }
 
-      for (let i = 0; i < plan.items.length; i++) {
-        try {
-          const track = await downloadAndPersistTrack(plan.items[i], job.userId, i + 1);
-          job.tracks.push(track);
-        } catch (err: any) {
-          job.failed += 1;
-          console.error(`[Import ${jobId}] Track ${i + 1} failed:`, err?.message || err);
+      // 4 downloads in parallel, dispatched in playlist order, so the first
+      // tracks (the ones a user starts playing) finish within seconds.
+      const results: any[] = new Array(plan.items.length);
+      let nextIndex = 0;
+      const downloadWorker = async () => {
+        while (true) {
+          const index = nextIndex;
+          nextIndex += 1;
+          if (index >= plan.items.length) return;
+          try {
+            results[index] = await downloadAndPersistTrack(plan.items[index], job.userId, index + 1);
+          } catch (err: any) {
+            job.failed += 1;
+            console.error(`[Import ${jobId}] Track ${index + 1} failed:`, err?.message || err);
+          }
+          // Refresh the library and progress after every single track.
+          job.tracks = results.filter(Boolean);
+          setProgress(job, {
+            current: job.tracks.length + job.failed,
+            message: plan.playlistTitle
+              ? `Импортировано ${job.tracks.length} из ${plan.items.length} треков${job.failed ? ` (ошибок: ${job.failed})` : ''}...`
+              : `Загружаем аудио в S3-облако...`,
+          });
         }
+      };
 
-        setProgress(job, {
-          current: i + 1,
-          message: plan.playlistTitle
-            ? `Импортировано ${job.tracks.length} из ${plan.items.length} треков${job.failed ? ` (ошибок: ${job.failed})` : ''}...`
-            : `Загружаем аудио в S3-облако...`,
-        });
-      }
+      await Promise.all(
+        Array.from({ length: Math.min(4, plan.items.length) }, () => downloadWorker())
+      );
 
       if (!job.tracks.length) {
         throw new Error('Не удалось импортировать ни одного трека');
@@ -1735,6 +2119,7 @@ router.post('/import', authenticateToken, importLimiter, async (req: AuthRequest
       console.error(`[Import ${jobId}] Failed:`, err?.message || err);
       setProgress(job, {
         status: 'error',
+        errorCode: err instanceof MetadataError ? err.errorCode : undefined,
         error: publicError(err),
         message: publicError(err),
       });
