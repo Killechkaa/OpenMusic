@@ -66,4 +66,8 @@ export interface AppSettings {
   smtpSecure: boolean;
   /** Downloader proxy URL (SOCKS5/HTTP). Empty = auto-detect a local proxy. */
   ytdlpProxy: string;
+  /** Track transition engine: off / equal-power crossfade / DJ beat+EQ blend. */
+  transitionMode: 'off' | 'crossfade' | 'dj';
+  /** Crossfade length in seconds (2–10). */
+  transitionDuration: number;
 }

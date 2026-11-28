@@ -21,6 +21,12 @@ interface SettingsModalProps {
 
 type Notice = { type: 'success' | 'error'; text: string } | null;
 
+const TRANSITION_MODES: { value: AppSettings['transitionMode']; label: string }[] = [
+  { value: 'off', label: 'Без перехода' },
+  { value: 'crossfade', label: 'Плавный кроссфейд' },
+  { value: 'dj', label: 'DJ-сведение по темпу и гармонии' },
+];
+
 interface DownloaderReport {
   ok: boolean;
   version?: string | null;
@@ -337,6 +343,53 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 Настройки сохраняются в localStorage и применяются к потокам через Web Audio API.
               </span>
             </div>
+          </section>
+
+          <section className="settings-section space-y-4">
+            <div className="settings-section-head">
+              <h3 className="section-title" style={{ fontSize: 15 }}>
+                <Radio size={16} style={{ marginRight: 8, flexShrink: 0 }} />
+                Переходы между треками
+              </h3>
+              <span className="modal-sub" style={{ fontSize: 11 }}>
+                {form.transitionMode === 'off' ? 'Выключены' : `${form.transitionDuration} с`}
+              </span>
+            </div>
+
+            <div className="field">
+              <label className="field-label">Режим перехода</label>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                {TRANSITION_MODES.map((mode) => (
+                  <button
+                    key={mode.value}
+                    type="button"
+                    className={`btn ${form.transitionMode === mode.value ? 'btn-primary' : 'btn-glass'}`}
+                    aria-pressed={form.transitionMode === mode.value}
+                    onClick={() => setForm({ ...form, transitionMode: mode.value })}
+                  >
+                    {mode.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <label className="theme-slider-row" style={{ opacity: form.transitionMode === 'off' ? 0.45 : 1 }}>
+              <span>Длительность перехода <b>{form.transitionDuration} с</b></span>
+              <input
+                type="range"
+                min={2}
+                max={10}
+                step={1}
+                value={form.transitionDuration}
+                disabled={form.transitionMode === 'off'}
+                onChange={(e) => setForm({ ...form, transitionDuration: Number(e.target.value) })}
+                className="glass-range"
+              />
+            </label>
+            <p className="settings-hint">
+              Кроссфейд плавно смешивает громкость двух треков. DJ-режим дополнительно подгоняет
+              темп и подбирает гармонически совместимую тональность.
+            </p>
           </section>
 
           <section className="settings-section space-y-4">

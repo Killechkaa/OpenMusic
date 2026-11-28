@@ -147,17 +147,33 @@ router.get('/:id/stream', async (req, res) => {
     // HEAD gives metadata without opening a body stream. The old implementation
     // fetched the whole object first and discarded that stream for range requests,
     // which leaked S3 sockets on every seek.
-    const head = await s3Client.send(new HeadObjectCommand({
-      Bucket: BUCKET_NAME,
-      Key: track.s3Key,
-    }));
+    let head;
+    try {
+      head = await s3Client.send(new HeadObjectCommand({
+        Bucket: BUCKET_NAME,
+        Key: track.s3Key,
+      }));
+    } catch (err: any) {
+      if (
+        err?.name === 'NoSuchKey' ||
+        err?.name === 'NotFound' ||
+        err?.$metadata?.httpStatusCode === 404
+      ) {
+        return res.status(404).json({ error: 'Audio file not found' });
+      }
+      throw err;
+    }
 
-    const contentLength = head.ContentLength || 0;
+    const contentLength = Number(head.ContentLength) || 0;
     const contentType = head.ContentType || 'audio/mpeg';
     const rangeHeader = req.headers.range;
 
+    if (contentLength === 0) {
+      return res.status(404).json({ error: 'Audio file not found' });
+    }
+
     if (rangeHeader) {
-      const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+      const match = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
       let start = 0;
       let end = contentLength - 1;
 

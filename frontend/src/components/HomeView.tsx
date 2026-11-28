@@ -71,7 +71,7 @@ function trackBadge(track: Track): string | null {
   return track.provider === 'deezer' ? 'Deezer' : 'iTunes';
 }
 
-const TrackCard: React.FC<{
+interface TrackCardProps {
   track: Track;
   isCurrent: boolean;
   isPlaying: boolean;
@@ -79,7 +79,11 @@ const TrackCard: React.FC<{
   isLiked?: boolean;
   onToggleLike?: (track: Track) => void;
   onPlay: (track: Track) => void;
-}> = ({ track, isCurrent, isPlaying, isLoading, isLiked, onToggleLike, onPlay }) => {
+}
+
+const TrackCard: React.FC<TrackCardProps> = React.memo(({
+  track, isCurrent, isPlaying, isLoading, isLiked, onToggleLike, onPlay,
+}: TrackCardProps) => {
   const badge = trackBadge(track);
   const cover = track.coverUrl || track.artwork;
   return (
@@ -131,13 +135,15 @@ const TrackCard: React.FC<{
       <span className="media-card-duration">{formatTime(track.duration)}</span>
     </div>
   );
-};
+});
 
-const PlaylistCard: React.FC<{
+interface PlaylistCardProps {
   playlist: Playlist;
   cover?: string | null;
   onOpen: () => void;
-}> = ({ playlist, cover, onOpen }) => (
+}
+
+const PlaylistCard: React.FC<PlaylistCardProps> = React.memo(({ playlist, cover, onOpen }: PlaylistCardProps) => (
   <button type="button" className="media-card" onClick={onOpen}>
     <span className="media-card-cover">
       {cover ? (
@@ -153,7 +159,7 @@ const PlaylistCard: React.FC<{
     <span className="media-card-sub">{playlist.trackIds.length} треков</span>
     <span className="media-card-duration">Коллекция</span>
   </button>
-);
+));
 
 const Carousel: React.FC<{
   title: string;

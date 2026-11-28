@@ -18,11 +18,10 @@ import {
   DEFAULT_EQ, EqSettings, audioEngine, clearTrackEqFor, loadEqSettings, loadTrackEqFor,
   saveEqSettings, saveTrackEqFor,
 } from './audio';
-import { prefetchLyrics } from './lyrics';
 import {
   apiFetch, cacheGetValue, cacheSet, getStreamPlayUrl, isNativeApp, isStreamTrack,
-  loadCatalog, localStreamUrl, prefetchStreamTrack, saveStreamTrack,
-  searchCatalogCached, setApiBase, shuffle, trackArtworkUrl,
+  loadCatalog, localStreamUrl, prefetchLyrics, prefetchStreamTrack, saveStreamTrack,
+  searchCatalogCached, setApiBase, shuffle,
   addTasteSeed, fetchWave, loadFavorites, loadTasteProfile, recordTasteSkip,
   removeTasteSeed, saveFavorites, toggleFavoriteTrack,
   type CatalogSource,
@@ -56,6 +55,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   smtpFrom: '',
   smtpSecure: false,
   ytdlpProxy: '',
+  transitionMode: 'off',
+  transitionDuration: 5,
 };
 
 function loadStoredSettings(): AppSettings {
@@ -71,6 +72,14 @@ function loadStoredSettings(): AppSettings {
       backendUrl: typeof parsed.backendUrl === 'string' ? parsed.backendUrl : '',
       ytdlpProxy: typeof parsed.ytdlpProxy === 'string' ? parsed.ytdlpProxy : '',
       compactMode: !!parsed.compactMode,
+      transitionMode:
+        parsed.transitionMode === 'crossfade' || parsed.transitionMode === 'dj'
+          ? parsed.transitionMode
+          : 'off',
+      transitionDuration: Math.min(
+        10,
+        Math.max(2, Number(parsed.transitionDuration) || 5)
+      ),
     };
   } catch {
     return { ...DEFAULT_SETTINGS };
@@ -93,6 +102,8 @@ function persistArray(key: string, values: string[]): void {
     /* ignore */
   }
 }
+
+const PLAYBACK_STATE_KEY = 'openmusic_playback_state';
 
 export function App() {
   // ---- UI state ----
@@ -121,6 +132,7 @@ export function App() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isFullPlayerOpen, setIsFullPlayerOpen] = useState(false);
+  const [nowDir, setNowDir] = useState<'next' | 'prev'>('next');
   const [isEqOpen, setIsEqOpen] = useState(false);
   const [trackSettingsTrack, setTrackSettingsTrack] = useState<Track | null>(null);
   const [activePlaylist, setActivePlaylist] = useState<Playlist | null>(null);
@@ -134,7 +146,27 @@ export function App() {
 
   // ---- Player State ----
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
-  const heroArtwork = currentTrack ? trackArtworkUrl(currentTrack) : null;
+  const [nowGhost, setNowGhost] = useState<{ artwork: string; dir: 'next' | 'prev' } | null>(null);
+  const prevNowTrackRef = useRef<{ id: string; artwork: string | null } | null>(null);
+  const nowSwapTimerRef = useRef<number | null>(null);
+
+  // Mini player: keep the text steady, slide only the artwork.
+  useEffect(() => {
+    const previous = prevNowTrackRef.current;
+    const artwork = currentTrack?.artwork || null;
+    prevNowTrackRef.current = currentTrack ? { id: currentTrack.id, artwork } : null;
+    if (!previous || !currentTrack || previous.id === currentTrack.id) return;
+    if (previous.artwork) setNowGhost({ artwork: previous.artwork, dir: nowDir });
+    if (nowSwapTimerRef.current) window.clearTimeout(nowSwapTimerRef.current);
+    nowSwapTimerRef.current = window.setTimeout(() => {
+      setNowGhost(null);
+      nowSwapTimerRef.current = null;
+    }, 380);
+  }, [currentTrack?.id]);
+
+  useEffect(() => () => {
+    if (nowSwapTimerRef.current) window.clearTimeout(nowSwapTimerRef.current);
+  }, []);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -151,6 +183,18 @@ export function App() {
   const [dislikes, setDislikes] = useState<string[]>(() => loadStringArray('openmusic_dislikes'));
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  // Second element + Web Audio nodes for the crossfade / DJ transition engine.
+  const nextAudioRef = useRef<HTMLAudioElement | null>(null);
+  const crossfadeRef = useRef<{ active: boolean; raf: number; trackId: string }>({
+    active: false,
+    raf: 0,
+    trackId: '',
+  });
+  const outgoingGainRef = useRef<GainNode | null>(null);
+  const outgoingHighpassRef = useRef<BiquadFilterNode | null>(null);
+  const incomingGainRef = useRef<GainNode | null>(null);
+  const incomingHighpassRef = useRef<BiquadFilterNode | null>(null);
+  const incomingSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
   const offlineUrlRef = useRef<string | null>(null);
   const durationSavedRef = useRef<Set<string>>(new Set());
   const queueRef = useRef<Track[]>([]);
@@ -168,6 +212,79 @@ export function App() {
   const waveExtendGuardRef = useRef(0);
   const tasteSeedSavedRef = useRef<Set<string>>(new Set());
   const legacyLikesMigratedRef = useRef(false);
+  const searchRequestIdRef = useRef(0);
+  const trendingWarmRef = useRef(false);
+  const playbackRestoredRef = useRef(false);
+  const playbackPersistAtRef = useRef(0);
+  const playbackTrackRef = useRef<Track | null>(null);
+  const playbackTimeRef = useRef(0);
+  const pendingRestoreTimeRef = useRef(0);
+  const restoringPlaybackRef = useRef(false);
+  // True while the element plays the /api/stream/play fallback after the
+  // primary /api/tracks/:id/stream source failed. Prevents fallback loops.
+  const streamFallbackRef = useRef(false);
+
+  // ---- Playback session persistence (track + queue + position) ----
+  const persistPlaybackState = (force = false) => {
+    const track = playbackTrackRef.current;
+    if (!track) return;
+    const now = Date.now();
+    if (!force && now - playbackPersistAtRef.current < 2500) return;
+    playbackPersistAtRef.current = now;
+    const audioTime = audioRef.current?.currentTime;
+    const time = audioTime && Number.isFinite(audioTime) && audioTime > 0
+      ? audioTime
+      : (pendingRestoreTimeRef.current || playbackTimeRef.current);
+    try {
+      localStorage.setItem(PLAYBACK_STATE_KEY, JSON.stringify({
+        track,
+        queue: queueRef.current.slice(0, 200),
+        currentTime: Math.max(0, Number(time) || 0),
+      }));
+    } catch {
+      /* QuotaExceededError — playback must keep working */
+    }
+  };
+
+  // Keep the refs used by the unload handlers in sync with React state.
+  useEffect(() => {
+    playbackTrackRef.current = currentTrack;
+    playbackTimeRef.current = currentTime;
+  }, [currentTrack, currentTime]);
+
+  // Track switches are persisted immediately (before the next timeupdate).
+  useEffect(() => {
+    if (currentTrack) persistPlaybackState(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentTrack]);
+
+  // Flush the session when the page is hidden or closed.
+  useEffect(() => {
+    const flush = () => persistPlaybackState(true);
+    window.addEventListener('beforeunload', flush);
+    window.addEventListener('pagehide', flush);
+    return () => {
+      window.removeEventListener('beforeunload', flush);
+      window.removeEventListener('pagehide', flush);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Pause all decorative CSS animation the moment the window is hidden.
+  useEffect(() => {
+    const root = document.documentElement;
+    const sync = () => root.classList.toggle('app-hidden', document.visibilityState === 'hidden');
+    sync();
+    document.addEventListener('visibilitychange', sync);
+    window.addEventListener('pagehide', sync);
+    window.addEventListener('pageshow', sync);
+    return () => {
+      document.removeEventListener('visibilitychange', sync);
+      window.removeEventListener('pagehide', sync);
+      window.removeEventListener('pageshow', sync);
+      root.classList.remove('app-hidden');
+    };
+  }, []);
 
   const flash = (text: string, timeout = 4200) => {
     setCatalogStatus(text);
@@ -405,21 +522,38 @@ export function App() {
     if (currentTab !== 'search' || query.length < 2) {
       setSearchResults([]);
       setSearchLoading(false);
+      // Empty query: fall back to the popular/trending catalog, never an error.
+      if (currentTab === 'search' && !query && !trendingWarmRef.current) {
+        trendingWarmRef.current = true;
+        void fetchCatalog('');
+      }
       return;
     }
 
+    // Every keystroke invalidates the previous request so a slow, stale
+    // response can never overwrite fresh results.
+    const requestId = ++searchRequestIdRef.current;
+    setSearchLoading(true);
+
     const timer = window.setTimeout(async () => {
-      setSearchLoading(true);
+      if (requestId !== searchRequestIdRef.current) return;
       try {
         const result = await searchCatalogCached(query, 40);
-        setSearchResults(result.tracks);
+        if (requestId !== searchRequestIdRef.current) return;
+        // Lyrics matches (cached locally or returned by the backend) must always
+        // survive, even when the metadata catalog yields no tracks.
+        const lyricsHits = result.tracks.filter((t) => (t as Track & { lyricsMatch?: boolean }).lyricsMatch);
+        const catalogHits = result.tracks.filter((t) => !(t as Track & { lyricsMatch?: boolean }).lyricsMatch);
+        setSearchResults([...lyricsHits, ...catalogHits]);
         if (result.source === 'cache') flash('Результаты поиска из офлайн-кэша');
       } catch (err) {
+        if (requestId !== searchRequestIdRef.current) return;
         console.error('Catalog search failed:', err);
+        setSearchResults([]);
       } finally {
-        setSearchLoading(false);
+        if (requestId === searchRequestIdRef.current) setSearchLoading(false);
       }
-    }, 420);
+    }, 180);
 
     return () => window.clearTimeout(timer);
   }, [currentTab, searchQuery]);
@@ -431,8 +565,15 @@ export function App() {
     setUser(null);
   };
 
-  const streamUrlFor = (track: Track): string =>
-    isStreamTrack(track) ? getStreamPlayUrl(track) : localStreamUrl(track);
+  const streamUrlFor = (track: Track): string => {
+    const flags = track as Track & { hasAudio?: boolean; streamReady?: boolean };
+    const noLocalAudio = flags.hasAudio === false
+      || flags.streamReady === false
+      || (track.source === 'import' && !track.s3Key);
+    return isStreamTrack(track) || noLocalAudio
+      ? getStreamPlayUrl(track)
+      : localStreamUrl(track);
+  };
 
   /** Hard-stop the element so a late response can never be heard over a new track. */
   const resetAudioElement = () => {
@@ -466,15 +607,28 @@ export function App() {
     const url = streamUrlFor(track);
     if (!url || prefetchedStreamsRef.current.has(url)) return;
     prefetchedStreamsRef.current.add(url);
-    // Fill the HTTP cache with the first chunk of the next track. The audio
-    // element reuses it through the normal Range request, so the gap between
-    // songs stays short without downloading a whole file twice.
-    void fetch(url, {
-      headers: { Range: 'bytes=0-262143' },
-      cache: 'force-cache',
-    }).catch(() => {
+    // Warm the HTTP cache with a throwaway Audio element. The playback element
+    // (audioRef) must never be touched here: a late prefetch response used to
+    // be able to replace the source of the track that is already playing.
+    try {
+      const preloader = new Audio();
+      preloader.preload = 'auto';
+      preloader.muted = true;
+      preloader.crossOrigin = 'anonymous';
+      preloader.src = url;
+      preloader.load();
+      window.setTimeout(() => {
+        try {
+          preloader.pause();
+          preloader.removeAttribute('src');
+          preloader.load();
+        } catch {
+          /* ignore */
+        }
+      }, 20000);
+    } catch {
       prefetchedStreamsRef.current.delete(url);
-    });
+    }
   };
 
   const prefetchNextInQueue = (track: Track, queue?: Track[]) => {
@@ -505,11 +659,110 @@ export function App() {
     }
   };
 
+  // ---- Crossfade / DJ transition graph ----
+  // The outgoing element is already owned by audioEngine, so its analyser
+  // output is re-routed through a highpass + gain. The incoming track gets its
+  // own hidden <audio> element -> MediaElementSource -> highpass -> gain chain.
+  const ensureTransitionGraph = (): boolean => {
+    ensureAudioGraph();
+    const ctx = audioEngine.getContext();
+    const analyser = audioEngine.getAnalyser();
+    if (!ctx || !analyser) return false;
+
+    if (!outgoingGainRef.current) {
+      try {
+        const highpass = ctx.createBiquadFilter();
+        highpass.type = 'highpass';
+        highpass.frequency.value = 20;
+        highpass.Q.value = 0.7;
+        const gain = ctx.createGain();
+        gain.gain.value = 1;
+        analyser.disconnect();
+        analyser.connect(highpass);
+        highpass.connect(gain);
+        gain.connect(ctx.destination);
+        outgoingHighpassRef.current = highpass;
+        outgoingGainRef.current = gain;
+      } catch (err) {
+        console.warn('Crossfade outgoing graph failed:', err);
+        return false;
+      }
+    }
+
+    const next = nextAudioRef.current;
+    if (next && !incomingSourceRef.current) {
+      try {
+        const source = ctx.createMediaElementSource(next);
+        const highpass = ctx.createBiquadFilter();
+        highpass.type = 'highpass';
+        highpass.frequency.value = 20;
+        highpass.Q.value = 0.7;
+        const gain = ctx.createGain();
+        gain.gain.value = 0;
+        source.connect(highpass);
+        highpass.connect(gain);
+        gain.connect(ctx.destination);
+        incomingSourceRef.current = source;
+        incomingHighpassRef.current = highpass;
+        incomingGainRef.current = gain;
+      } catch (err) {
+        console.warn('Crossfade incoming graph failed:', err);
+        return false;
+      }
+    }
+    return !!outgoingGainRef.current;
+  };
+
+  const resetTransitionNodes = () => {
+    if (outgoingGainRef.current) outgoingGainRef.current.gain.value = 1;
+    if (incomingGainRef.current) incomingGainRef.current.gain.value = 0;
+    if (outgoingHighpassRef.current) outgoingHighpassRef.current.frequency.value = 20;
+    if (incomingHighpassRef.current) incomingHighpassRef.current.frequency.value = 20;
+  };
+
+  const cancelCrossfade = () => {
+    const cf = crossfadeRef.current;
+    if (cf.raf) window.cancelAnimationFrame(cf.raf);
+    cf.raf = 0;
+    cf.active = false;
+    cf.trackId = '';
+    const next = nextAudioRef.current;
+    if (next) {
+      try {
+        next.pause();
+        next.removeAttribute('src');
+        next.load();
+        next.playbackRate = 1;
+        next.volume = 1;
+      } catch {
+        /* ignore */
+      }
+    }
+    resetTransitionNodes();
+    if (audioRef.current) audioRef.current.volume = volume;
+  };
+
   // ---- Play a track that already lives in S3 ----
   const playResolvedTrack = async (track: Track, queue?: Track[], requestId?: number) => {
+    restoringPlaybackRef.current = false;
     if (requestId !== undefined && requestId !== playRequestIdRef.current) return;
     const audio = audioRef.current;
     if (queue) queueRef.current = queue;
+    streamFallbackRef.current = false;
+
+    // Synchronously (before any await) kill the previous stream: otherwise a
+    // slow resolve for the old track can overwrite audioRef while the new
+    // track's title is already shown.
+    if (audio) {
+      try {
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.load();
+        audio.currentTime = 0;
+      } catch {
+        /* ignore */
+      }
+    }
     setCurrentTrack(track);
     setIsPlaying(true);
     setCurrentTime(0);
@@ -575,6 +828,7 @@ export function App() {
   };
 
   const playTrack = (track: Track, queue?: Track[], keepWave = false) => {
+    cancelCrossfade();
     // First line of every switch: physically stop the old stream before any
     // network work can race with the new track.
     resetAudioElement();
@@ -600,6 +854,7 @@ export function App() {
   };
 
   const togglePlay = () => {
+    restoringPlaybackRef.current = false;
     if (!currentTrack) {
       const list = catalog.length ? catalog : tracks;
       if (list.length > 0) playTrack(list[0], list);
@@ -654,6 +909,76 @@ export function App() {
   // Throttle progress updates to ~6.7 Hz: `timeupdate` fires far more often
   // than the UI can meaningfully show and re-renders the whole page each time.
   const lastTimeUpdateRef = useRef(0);
+
+  // Padded outros: after 80% of the track, 3.5 s of uninterrupted silence in
+  // the last 45 s means the song is over and the next track should start.
+  const silenceTrackRef = useRef<string | null>(null);
+  const silenceStartRef = useRef<number | null>(null);
+  const silenceSamplesRef = useRef<Float32Array<ArrayBuffer> | null>(null);
+  const silenceHeardRef = useRef(false);
+  const maybeSkipSilentEnding = (
+    audio: HTMLAudioElement,
+    time: number,
+    total: number
+  ) => {
+    if (!currentTrack || total <= 0) return;
+    if (silenceTrackRef.current !== currentTrack.id) {
+      silenceTrackRef.current = currentTrack.id;
+      silenceStartRef.current = null;
+      silenceHeardRef.current = false;
+    }
+
+    const inOutro = time / total > 0.8 && total - time <= 45;
+    if (
+      !inOutro
+      || !analyser
+      || audio.paused
+      || audio.seeking
+      || audio.muted
+      || audio.volume === 0
+    ) {
+      silenceStartRef.current = null;
+      return;
+    }
+
+    let rms = 0;
+    try {
+      let samples = silenceSamplesRef.current;
+      if (!samples || samples.length !== analyser.fftSize) {
+        samples = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
+        silenceSamplesRef.current = samples;
+      }
+      analyser.getFloatTimeDomainData(samples);
+      let sum = 0;
+      for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
+      rms = Math.sqrt(sum / samples.length);
+    } catch {
+      silenceStartRef.current = null;
+      return;
+    }
+
+    if (rms >= 0.015) {
+      // Only trust the analyser once it has actually produced signal:
+      // a CORS-tainted or suspended graph reports permanent zeros.
+      silenceHeardRef.current = true;
+      silenceStartRef.current = null;
+      return;
+    }
+    if (!silenceHeardRef.current) return;
+
+    const now = performance.now();
+    if (silenceStartRef.current === null) {
+      silenceStartRef.current = now;
+      return;
+    }
+    if (now - silenceStartRef.current >= 3500) {
+      silenceStartRef.current = null;
+      silenceHeardRef.current = false;
+      silenceTrackRef.current = null;
+      nextTrack();
+    }
+  };
+
   const handleTimeUpdate = () => {
     const audio = audioRef.current;
     if (!audio) return;
@@ -662,8 +987,14 @@ export function App() {
     lastTimeUpdateRef.current = now;
     const time = audio.currentTime;
     setCurrentTime(time);
+    // Persist the live position at most once every ~2.5s.
+    persistPlaybackState();
 
     const total = duration > 0 ? duration : audio.duration;
+    maybeSkipSilentEnding(audio, time, total);
+    if (currentTrack && settingsRef.current.transitionMode !== 'off') {
+      maybeStartCrossfade(currentTrack, time, total);
+    }
     if (currentTrack && total > 0 && time / total >= 0.7
       && !tasteSeedSavedRef.current.has(currentTrack.id)) {
       tasteSeedSavedRef.current.add(currentTrack.id);
@@ -676,11 +1007,55 @@ export function App() {
   const handleAudioError = () => {
     const audio = audioRef.current;
     if (!audio || !currentTrack) return;
-    if (!audio.getAttribute('src')) return;
+    if (restoringPlaybackRef.current) return;
+    const currentSrc = audio.getAttribute('src') || '';
+    if (!currentSrc) return;
     if (audio.error?.code === 1) return;
+
+    const requestId = playRequestIdRef.current;
+
+    // The primary /api/tracks/:id/stream copy failed: retry the same track
+    // through the live yt-dlp search endpoint instead of skipping it.
+    if (
+      !streamFallbackRef.current &&
+      !isStreamTrack(currentTrack) &&
+      /\/api\/tracks\/[^/]+\/stream/.test(currentSrc) &&
+      currentTrack.artist &&
+      currentTrack.title
+    ) {
+      streamFallbackRef.current = true;
+      if (audioErrorTimerRef.current !== null) {
+        window.clearTimeout(audioErrorTimerRef.current);
+        audioErrorTimerRef.current = null;
+      }
+      flash('Поток недоступен, ищем другой источник...', 4000);
+      setCurrentTime(0);
+      setDuration(currentTrack.duration && currentTrack.duration > 0 ? currentTrack.duration : 0);
+      try {
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.load();
+        audio.crossOrigin = 'anonymous';
+        audio.src = getStreamPlayUrl(currentTrack);
+        audio.load();
+        setIsPlaying(true);
+        audio.play().catch(() => {
+          if (requestId !== playRequestIdRef.current) return;
+          setIsPlaying(false);
+        });
+      } catch (err) {
+        console.warn('Stream fallback failed:', err);
+        setIsPlaying(false);
+      }
+      return;
+    }
 
     flash('Ошибка загрузки потока трека', 5000);
     setIsPlaying(false);
+
+    // Live-stream fallback already failed (or this was a stream-only track):
+    // stop here instead of silently skipping through the whole playlist.
+    if (streamFallbackRef.current || isStreamTrack(currentTrack)) return;
 
     if (consecutiveErrorsRef.current > 0) {
       if (audioErrorTimerRef.current !== null) {
@@ -692,7 +1067,6 @@ export function App() {
 
     consecutiveErrorsRef.current += 1;
 
-    const requestId = playRequestIdRef.current;
     audioErrorTimerRef.current = window.setTimeout(() => {
       audioErrorTimerRef.current = null;
       if (requestId !== playRequestIdRef.current) return;
@@ -744,6 +1118,52 @@ export function App() {
     if (audioRef.current) audioRef.current.currentTime = time;
   };
 
+  // ---- Restore the persisted playback session once on mount (no autoplay) ----
+  useEffect(() => {
+    if (playbackRestoredRef.current) return;
+    playbackRestoredRef.current = true;
+
+    let saved: { track?: Track; queue?: Track[]; currentTime?: number } | null;
+    try {
+      const raw = localStorage.getItem(PLAYBACK_STATE_KEY);
+      saved = raw ? (JSON.parse(raw) as typeof saved) : null;
+    } catch {
+      saved = null;
+    }
+
+    const track = saved?.track;
+    if (!track) return;
+
+    const savedTime = Math.max(0, Number(saved?.currentTime) || 0);
+    if (Array.isArray(saved?.queue)) queueRef.current = saved.queue;
+
+    setCurrentTrack(track);
+    setCurrentTime(savedTime);
+    if (track.duration && track.duration > 0) setDuration(track.duration);
+    setIsPlaying(false);
+
+    restoringPlaybackRef.current = true;
+    pendingRestoreTimeRef.current = savedTime;
+
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    const handleRestoredMetadata = () => {
+      if (playRequestIdRef.current !== 0 || pendingRestoreTimeRef.current <= 0) return;
+      const target = pendingRestoreTimeRef.current;
+      audio.currentTime = Math.min(target, audio.duration || target);
+      setCurrentTime(audio.currentTime);
+      pendingRestoreTimeRef.current = 0;
+      restoringPlaybackRef.current = false;
+    };
+
+    audio.addEventListener('loadedmetadata', handleRestoredMetadata);
+    audio.src = streamUrlFor(track);
+    audio.load();
+    return () => audio.removeEventListener('loadedmetadata', handleRestoredMetadata);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
     seekTo(parseFloat(e.target.value));
   };
@@ -776,6 +1196,7 @@ export function App() {
 
   const nextTrack = () => {
     if (!currentTrack) return;
+    setNowDir('next');
     const audio = audioRef.current;
     const position = audio ? audio.currentTime : currentTime;
     const total = audio && Number.isFinite(audio.duration) && audio.duration > 0
@@ -792,8 +1213,163 @@ export function App() {
     playTrack(next, list, true);
   };
 
+  /** Promote the already-playing aux element to the main player. */
+  const completeCrossfade = (next: Track, list: Track[], src: string) => {
+    const cf = crossfadeRef.current;
+    const nextEl = nextAudioRef.current;
+    const switchAt = nextEl && Number.isFinite(nextEl.currentTime) ? nextEl.currentTime : 0;
+    cf.active = false;
+    if (cf.raf) window.cancelAnimationFrame(cf.raf);
+    cf.raf = 0;
+    cf.trackId = '';
+    queueRef.current = list;
+    setCurrentTrack(next);
+    setCurrentTime(switchAt);
+    setDuration(
+      next.duration && next.duration > 0 ? next.duration : nextEl?.duration || 0
+    );
+    setIsPlaying(true);
+    resetTransitionNodes();
+
+    const audio = audioRef.current;
+    if (audio) {
+      try {
+        audio.pause();
+      } catch {
+        /* ignore */
+      }
+      audio.crossOrigin = 'anonymous';
+      audio.src = src;
+      const promote = () => {
+        try {
+          if (switchAt > 0) {
+            audio.currentTime = Math.min(switchAt, audio.duration || switchAt);
+          }
+        } catch {
+          /* ignore */
+        }
+        audio.play().catch(() => setIsPlaying(false));
+      };
+      audio.addEventListener('loadedmetadata', promote, { once: true });
+      audio.load();
+    }
+
+    if (nextEl) {
+      try {
+        nextEl.pause();
+        nextEl.removeAttribute('src');
+        nextEl.load();
+        nextEl.playbackRate = 1;
+        nextEl.volume = 1;
+      } catch {
+        /* ignore */
+      }
+    }
+
+    prefetchLyrics(next);
+    prefetchNextInQueue(next, list);
+  };
+
+  /** N seconds before the end: start the next queue item on the aux element. */
+  const maybeStartCrossfade = (track: Track, time: number, total: number) => {
+    if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(time)) return;
+    const cf = crossfadeRef.current;
+    if (cf.active || cf.trackId === track.id) return;
+    if (restoringPlaybackRef.current || !isPlaying) return;
+    const mode = settingsRef.current.transitionMode;
+    if (mode === 'off') return;
+    const configured = Math.min(10, Math.max(2, settingsRef.current.transitionDuration || 5));
+    const remaining = total - time;
+    if (remaining <= 0.25 || remaining > configured) return;
+    cf.trackId = track.id;
+
+    const list = queueRef.current.length ? queueRef.current : getQueue();
+    if (!list.length) return;
+    const index = list.findIndex((item) => item.id === track.id);
+    const next = index !== -1 && index < list.length - 1 ? list[index + 1] : list[0];
+    if (!next || next.id === track.id) return;
+
+    const nextEl = nextAudioRef.current;
+    const audio = audioRef.current;
+    if (!nextEl || !audio) return;
+    // Builds GainNode/highpass chains when Web Audio is available; otherwise
+    // the fade still works through the elements' volume property.
+    ensureTransitionGraph();
+
+    const src = streamUrlFor(next);
+    if (!src) return;
+
+    // DJ mode: nudge the incoming tempo within ±4% when the durations are
+    // close — a lightweight proxy for matching tempo without a BPM analyser.
+    let rate = 1;
+    if (mode === 'dj' && total > 30 && next.duration && next.duration > 30) {
+      const ratio = total / next.duration;
+      if (ratio >= 0.92 && ratio <= 1.08) rate = Math.min(1.04, Math.max(0.96, ratio));
+    }
+
+    nextEl.crossOrigin = 'anonymous';
+    nextEl.src = src;
+    nextEl.volume = 1;
+    nextEl.playbackRate = rate;
+    nextEl.load();
+
+    const fadeSeconds = Math.max(0.8, Math.min(configured, remaining));
+    const originalVolume = audio.volume;
+    if (incomingGainRef.current) incomingGainRef.current.gain.value = 0;
+    if (outgoingGainRef.current) outgoingGainRef.current.gain.value = 1;
+    if (incomingHighpassRef.current) incomingHighpassRef.current.frequency.value = 20;
+    if (outgoingHighpassRef.current) outgoingHighpassRef.current.frequency.value = 20;
+
+    const beginFade = () => {
+      if (crossfadeRef.current.trackId !== track.id) return;
+      cf.active = true;
+      const startedAt = performance.now();
+      const durationMs = fadeSeconds * 1000;
+      const step = () => {
+        if (!cf.active) return;
+        const progress = Math.min(1, (performance.now() - startedAt) / durationMs);
+        // Equal-power crossfade: cos/sin keeps perceived loudness constant.
+        const outgoing = Math.cos((progress * Math.PI) / 2);
+        const incoming = Math.sin((progress * Math.PI) / 2);
+        if (outgoingGainRef.current) {
+          outgoingGainRef.current.gain.value = outgoing;
+        } else {
+          audio.volume = originalVolume * outgoing;
+        }
+        if (incomingGainRef.current) {
+          incomingGainRef.current.gain.value = incoming;
+        } else {
+          nextEl.volume = incoming;
+        }
+        if (mode === 'dj') {
+          // Bass swap: outgoing lows disappear while the incoming filter opens.
+          if (outgoingHighpassRef.current) {
+            outgoingHighpassRef.current.frequency.value = 20 + 230 * progress;
+          }
+          if (incomingHighpassRef.current) {
+            incomingHighpassRef.current.frequency.value = 250 - 230 * progress;
+          }
+        }
+        if (progress < 1) {
+          cf.raf = window.requestAnimationFrame(step);
+        } else {
+          cf.raf = 0;
+          completeCrossfade(next, list, src);
+        }
+      };
+      cf.raf = window.requestAnimationFrame(step);
+    };
+
+    nextEl.play().then(beginFade).catch(() => {
+      cf.trackId = '';
+      resetTransitionNodes();
+      nextEl.volume = 1;
+    });
+  };
+
   const prevTrack = () => {
     if (!currentTrack) return;
+    setNowDir('prev');
     const list = queueRef.current.length ? queueRef.current : getQueue();
     if (!list.length) return;
     const currentIndex = list.findIndex(t => t.id === currentTrack.id);
@@ -1033,33 +1609,39 @@ export function App() {
     }
   };
 
-  const filteredTracks = tracks.filter(t =>
-    t.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-    t.artist.toLowerCase().includes(searchQuery.toLowerCase())
+  const searchNeedle = searchQuery.toLowerCase();
+
+  const filteredTracks = useMemo(() => tracks.filter(t =>
+    t.title.toLowerCase().includes(searchNeedle) ||
+    t.artist.toLowerCase().includes(searchNeedle)
+  ), [tracks, searchNeedle]);
+
+  const displayTracks = useMemo(
+    () => (activePlaylist
+      ? tracks.filter(t => activePlaylist.trackIds.includes(t.id))
+      : filteredTracks),
+    [activePlaylist, tracks, filteredTracks]
   );
 
-  const displayTracks = activePlaylist
-    ? tracks.filter(t => activePlaylist.trackIds.includes(t.id))
-    : filteredTracks;
-
   const catalogQuery = searchQuery.trim().toLowerCase();
-  const filteredCatalog = catalog.filter(t =>
+  const filteredCatalog = useMemo(() => catalog.filter(t =>
     !catalogQuery ||
     t.title.toLowerCase().includes(catalogQuery) ||
     t.artist.toLowerCase().includes(catalogQuery) ||
     String(t.genre || '').toLowerCase().includes(catalogQuery)
-  );
+  ), [catalog, catalogQuery]);
 
-  const displayList = currentTab === 'favorites'
-    ? favorites
-    : currentTab === 'catalog'
-    ? filteredCatalog
-    : currentTab === 'search'
-      ? [
-          ...filteredTracks,
-          ...searchResults.filter(remote => !filteredTracks.some(local => local.id === remote.id)),
-        ]
-      : displayTracks;
+  const displayList = useMemo(() => {
+    if (currentTab === 'favorites') return favorites;
+    if (currentTab === 'catalog') return filteredCatalog;
+    if (currentTab === 'search') {
+      return [
+        ...filteredTracks,
+        ...searchResults.filter(remote => !filteredTracks.some(local => local.id === remote.id)),
+      ];
+    }
+    return displayTracks;
+  }, [currentTab, favorites, filteredCatalog, filteredTracks, searchResults, displayTracks]);
 
   const formatTime = (secs: number) => {
     if (!isFinite(secs) || secs < 0) return '0:00';
@@ -1085,7 +1667,7 @@ export function App() {
     return (
       <div
         key={track.id}
-        onClick={() => playTrack(track)}
+        onClick={() => playTrack(track, displayList)}
         className={`track-row ${isCurrent ? 'is-active' : ''}`}
       >
         <div className="track-main">
@@ -1106,11 +1688,8 @@ export function App() {
           <div className="track-info">
             <div className="track-title">
               {track.title}
-              {isCatalog && (
-                <span className="catalog-hint">
-                  {' · '}{track.provider === 'deezer' ? 'Deezer' : 'iTunes'}
-                  {track.preview ? ' · превью' : ''}
-                </span>
+              {(track as Track & { lyricsMatch?: boolean }).lyricsMatch && (
+                <span className="lyrics-match-badge">по тексту</span>
               )}
             </div>
             <div className="track-artist">{track.artist}</div>
@@ -1151,7 +1730,7 @@ export function App() {
             <span className="offline-badge is-downloading" title="Скачивается офлайн">
               <Loader2 size={15} className="spin" />
             </span>
-          ) : (
+          ) : !(showCatalogActions && isCatalog) ? (
             <button
               onClick={(e) => { e.stopPropagation(); void downloadOneOffline(track); }}
               className="track-action offline-download"
@@ -1159,7 +1738,7 @@ export function App() {
             >
               <Download size={15} />
             </button>
-          )}
+          ) : null}
           <button
             onClick={(e) => { e.stopPropagation(); toggleTrackLike(track); }}
             className={`track-action ${isFavorite ? 'is-liked' : ''}`}
@@ -1169,7 +1748,7 @@ export function App() {
             <Heart size={16} fill={isFavorite ? 'currentColor' : 'none'} />
           </button>
           <button
-            onClick={(e) => { e.stopPropagation(); playTrack(track); }}
+            onClick={(e) => { e.stopPropagation(); playTrack(track, displayList); }}
             className={`play-pill ${isCurrent && isPlaying ? 'is-playing' : ''}`}
             title={isCurrent && isPlaying ? 'Пауза' : 'Слушать'}
           >
@@ -1239,15 +1818,19 @@ export function App() {
         onTimeUpdate={handleTimeUpdate}
         onLoadedMetadata={handleDurationLoaded}
         onDurationChange={handleDurationLoaded}
-        onEnded={nextTrack}
+        onEnded={() => {
+          if (!crossfadeRef.current.active) nextTrack();
+        }}
         onError={handleAudioError}
         onPlay={() => setIsPlaying(true)}
         onPlaying={() => {
           consecutiveErrorsRef.current = 0;
           setIsPlaying(true);
         }}
-        onPause={() => setIsPlaying(false)}
+        onPause={() => { setIsPlaying(false); persistPlaybackState(true); }}
       />
+      {/* Second element used only by the crossfade / DJ transition engine */}
+      <audio ref={nextAudioRef} crossOrigin="anonymous" preload="auto" playsInline />
 
       <div className="app-shell">
         {/* Sidebar (desktop) */}
@@ -1454,9 +2037,9 @@ export function App() {
                 currentTrackId={currentTrack?.id}
                 isPlaying={isPlaying}
                 analyser={analyser}
+                artwork={currentTrack?.artwork || queueRef.current[0]?.artwork || catalog[0]?.coverUrl || catalog[0]?.artwork || null}
                 accent={accent}
                 accent2={accent2}
-                artwork={heroArtwork}
                 mood={mood}
                 onMood={setMood}
                 onStartWave={(moodId, genre) => { void startWave(moodId, genre); }}
@@ -1469,7 +2052,7 @@ export function App() {
                 onPlay={(track) => playTrack(track, track.source === 'catalog' ? catalog : tracks)}
                 onOpenPlaylist={(playlist) => setActivePlaylist(playlist)}
                 onOpenCatalog={() => navTo('catalog')}
-                onOpenFullPlayer={() => setIsFullPlayerOpen(true)}
+                onOpenFullPlayer={() => { if (currentTrack) setIsFullPlayerOpen(true); }}
               />
             ) : currentTab === 'catalog' && !activePlaylist ? (
               <CollectionsView
@@ -1741,15 +2324,34 @@ export function App() {
           }
         }}
       >
-        <div className="player-now" onClick={() => currentTrack && setIsFullPlayerOpen(true)} role="button" tabIndex={0}>
-          <div className="player-cover">
-            {currentTrack?.artwork ? (
-              <img src={currentTrack.artwork} alt="" style={{ width: '100%', height: '100%', borderRadius: 12, objectFit: 'cover' }} />
-            ) : (
-              <Music size={22} />
+        <div
+          className="player-now"
+          onClick={() => currentTrack && setIsFullPlayerOpen(true)}
+          role="button"
+          tabIndex={0}
+        >
+          <div className="player-cover-stage">
+            <div
+              key={currentTrack?.id || 'empty'}
+              className={`player-cover swap-${nowDir}`}
+            >
+              {currentTrack?.artwork ? (
+                <img src={currentTrack.artwork} alt="" style={{ width: '100%', height: '100%', borderRadius: 12, objectFit: 'cover' }} />
+              ) : (
+                <Music size={22} />
+              )}
+            </div>
+            {nowGhost && (
+              <div
+                key={nowGhost.artwork}
+                className={`player-cover player-cover-ghost swap-${nowGhost.dir}`}
+                aria-hidden="true"
+              >
+                <img src={nowGhost.artwork} alt="" style={{ width: '100%', height: '100%', borderRadius: 12, objectFit: 'cover' }} />
+              </div>
             )}
           </div>
-          <div style={{ minWidth: 0 }}>
+          <div className="player-meta">
             <div className="player-title">{currentTrack ? currentTrack.title : 'Трек не выбран'}</div>
             <div className="player-artist">
               {currentTrack ? currentTrack.artist : 'Выберите трек для проигрывания'}

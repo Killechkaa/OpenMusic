@@ -62,7 +62,16 @@ let cached: { at: number; channel: NetworkChannel } | null = null;
  * setting) wins, otherwise a local proxy client is auto-detected.
  */
 export async function resolveNetworkChannel(force = false): Promise<NetworkChannel> {
-  const fromEnv = normalizeProxy(process.env.YTDLP_PROXY || '');
+  const fromEnv = normalizeProxy(
+    process.env.YTDLP_PROXY ||
+      process.env.HTTPS_PROXY ||
+      process.env.https_proxy ||
+      process.env.HTTP_PROXY ||
+      process.env.http_proxy ||
+      process.env.ALL_PROXY ||
+      process.env.all_proxy ||
+      ''
+  );
   if (fromEnv) {
     return { mode: 'manual-proxy', proxy: fromEnv, source: 'env' };
   }

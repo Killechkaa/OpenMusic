@@ -3901,3 +3901,420 @@ html[data-theme="mono"] .collection-card::after {
   height: 15px;
   cursor: pointer;
 }
+
+/* -----------------------------------------------------------
+   APPEARANCE STUDIO — surface styles & palettes
+   ----------------------------------------------------------- */
+
+/* Surface style picker */
+.style-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.style-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  text-align: left;
+  color: var(--text, #f4f7fb);
+  font: inherit;
+  cursor: pointer;
+  appearance: none;
+  overflow: hidden;
+  -webkit-tap-highlight-color: transparent;
+  transition: background 0.18s ease, border-color 0.18s ease,
+    transform 0.18s ease, box-shadow 0.18s ease;
+}
+
+.style-tile:hover {
+  background: rgba(255, 255, 255, 0.075);
+  border-color: rgba(255, 255, 255, 0.2);
+  transform: translateY(-1px);
+}
+
+.style-tile:active {
+  transform: translateY(0) scale(0.99);
+}
+
+.style-tile:focus-visible {
+  outline: 2px solid var(--accent, #34d399);
+  outline-offset: 2px;
+}
+
+.style-tile.selected {
+  border-color: var(--accent, #34d399);
+  background: var(--accent-soft, rgba(52, 211, 153, 0.16));
+  box-shadow: 0 0 0 1px var(--accent, #34d399),
+    0 10px 24px -14px rgba(0, 0, 0, 0.7);
+}
+
+.style-tile.selected::after {
+  content: '';
+  position: absolute;
+  top: 11px;
+  right: 11px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--accent, #34d399);
+  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.35),
+    0 0 10px var(--accent, #34d399);
+}
+
+.style-tile-preview {
+  display: block;
+  width: 100%;
+  height: 34px;
+  margin-bottom: 6px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.18),
+    rgba(255, 255, 255, 0.03)
+  );
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  pointer-events: none;
+  transition: filter 0.18s ease, transform 0.18s ease;
+}
+
+.style-tile:hover .style-tile-preview {
+  filter: brightness(1.12);
+}
+
+.style-tile-name {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: 0.1px;
+}
+
+.style-tile-tag {
+  font-size: 11px;
+  line-height: 1.25;
+  color: rgba(255, 255, 255, 0.55);
+}
+
+.style-tile.selected .style-tile-tag {
+  color: rgba(255, 255, 255, 0.78);
+}
+
+/* Per-style previews */
+.style-tile-liquid .style-tile-preview {
+  background:
+    radial-gradient(130% 150% at 12% 18%, rgba(125, 211, 252, 0.7), transparent 58%),
+    radial-gradient(130% 150% at 88% 84%, rgba(192, 132, 252, 0.65), transparent 60%),
+    linear-gradient(135deg, #0a1220, #0a0618);
+}
+
+.style-tile-cyber .style-tile-preview {
+  background:
+    repeating-linear-gradient(
+      0deg,
+      rgba(34, 211, 238, 0.22) 0 1px,
+      transparent 1px 9px
+    ),
+    repeating-linear-gradient(
+      90deg,
+      rgba(168, 85, 247, 0.22) 0 1px,
+      transparent 1px 9px
+    ),
+    linear-gradient(135deg, #05101c, #120528);
+}
+
+.style-tile-warm .style-tile-preview {
+  background:
+    radial-gradient(120% 150% at 20% 0%, rgba(255, 214, 140, 0.85), transparent 60%),
+    linear-gradient(135deg, #3a1a08, #7a3410 55%, #1c0d05);
+}
+
+.style-tile-oled .style-tile-preview {
+  background:
+    radial-gradient(100% 120% at 50% 0%, rgba(255, 255, 255, 0.16), transparent 62%),
+    linear-gradient(135deg, #000000, #050505);
+}
+
+/* Color palette picker */
+.palette-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.palette-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  text-align: left;
+  color: var(--text, #f4f7fb);
+  font: inherit;
+  cursor: pointer;
+  appearance: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: background 0.18s ease, border-color 0.18s ease,
+    transform 0.18s ease, box-shadow 0.18s ease;
+}
+
+.palette-chip:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.2);
+  transform: translateY(-1px);
+}
+
+.palette-chip:active {
+  transform: translateY(0) scale(0.99);
+}
+
+.palette-chip:focus-visible {
+  outline: 2px solid var(--accent, #34d399);
+  outline-offset: 2px;
+}
+
+.palette-chip.selected {
+  border-color: var(--accent, #34d399);
+  background: var(--accent-soft, rgba(52, 211, 153, 0.16));
+  box-shadow: 0 0 0 1px var(--accent, #34d399);
+}
+
+.palette-swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.25),
+    0 2px 6px rgba(0, 0, 0, 0.45);
+  transition: transform 0.18s ease, box-shadow 0.18s ease;
+}
+
+.palette-chip:hover .palette-swatch {
+  transform: scale(1.12);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35),
+    0 0 10px rgba(255, 255, 255, 0.28);
+}
+
+.palette-chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  line-height: 1.2;
+}
+
+@media (max-width: 520px) {
+  .style-tile {
+    padding: 10px 12px;
+  }
+
+  .style-tile-preview {
+    height: 28px;
+  }
+
+  .palette-chip {
+    gap: 6px;
+    padding: 7px 9px;
+  }
+
+  .palette-chip-name {
+    font-size: 11px;
+  }
+}
+
+/* -----------------------------------------------------------
+   SURFACE STYLES — html[data-style]
+   ----------------------------------------------------------- */
+
+html[data-style] {
+  --surface-radius: 16px;
+  --surface-border: rgba(255, 255, 255, 0.1);
+  --surface-glow: 0 0 0 rgba(0, 0, 0, 0);
+  --surface-tint: rgba(255, 255, 255, 0.04);
+  --surface-blur: none;
+}
+
+html[data-style] body {
+  transition: background 0.45s ease, color 0.3s ease;
+}
+
+/* Shared surface treatment driven by the style variables. */
+html[data-style] :is([class*="card"], [class*="panel"], [class*="modal"], [class*="sheet"], [class*="glass"], [class*="popover"]),
+html[data-style] .style-tile,
+html[data-style] .palette-chip {
+  border-radius: var(--surface-radius);
+  border-color: var(--surface-border);
+  box-shadow: var(--surface-glow);
+  transition: border-radius 0.25s ease, border-color 0.25s ease,
+    box-shadow 0.25s ease, background 0.25s ease;
+}
+
+/* Keep the active state visible above the shared surface glow. */
+html[data-style] .style-tile.selected,
+html[data-style] .palette-chip.selected {
+  border-color: var(--accent, #34d399);
+  box-shadow: 0 0 0 1px var(--accent, #34d399);
+}
+
+/* Liquid — deep glossy glass, big soft radii. */
+html[data-style="liquid"] {
+  --surface-radius: 20px;
+  --surface-border: rgba(150, 190, 255, 0.2);
+  --surface-glow: 0 18px 44px -26px rgba(96, 148, 255, 0.6);
+  --surface-tint: rgba(130, 170, 255, 0.06);
+  --surface-blur: blur(22px) saturate(155%);
+}
+
+html[data-style="liquid"] body {
+  background:
+    radial-gradient(1100px 780px at 6% -12%, rgba(125, 211, 252, 0.18), transparent 58%),
+    radial-gradient(950px 760px at 104% 2%, rgba(192, 132, 252, 0.18), transparent 56%),
+    radial-gradient(900px 760px at 50% 118%, rgba(45, 212, 191, 0.1), transparent 62%),
+    var(--app-bg, #070b18);
+}
+
+html[data-style="liquid"] :is([class*="card"], [class*="panel"], [class*="modal"], [class*="sheet"], [class*="glass"]) {
+  backdrop-filter: var(--surface-blur);
+  -webkit-backdrop-filter: var(--surface-blur);
+}
+
+/* Cyber — sharp neon edges and a faint circuit grid. */
+html[data-style="cyber"] {
+  --surface-radius: 8px;
+  --surface-border: rgba(34, 211, 238, 0.28);
+  --surface-glow: 0 0 0 1px rgba(34, 211, 238, 0.12),
+    0 0 26px -10px rgba(34, 211, 238, 0.55);
+  --surface-tint: rgba(34, 211, 238, 0.05);
+}
+
+html[data-style="cyber"] body {
+  background:
+    linear-gradient(rgba(34, 211, 238, 0.045) 1px, transparent 1px) 0 0 / 44px 44px,
+    linear-gradient(90deg, rgba(34, 211, 238, 0.045) 1px, transparent 1px) 0 0 / 44px 44px,
+    radial-gradient(900px 700px at 8% -10%, rgba(168, 85, 247, 0.2), transparent 58%),
+    radial-gradient(900px 700px at 104% 0%, rgba(34, 211, 238, 0.16), transparent 56%),
+    #070311;
+  background-attachment: fixed;
+}
+
+html[data-style="cyber"] .field-label {
+  letter-spacing: 1px;
+  text-transform: uppercase;
+}
+
+html[data-style="cyber"] .style-tile-name,
+html[data-style="cyber"] .palette-chip-name {
+  letter-spacing: 0.4px;
+}
+
+/* Warm — amber light, softer corners, cozy glow. */
+html[data-style="warm"] {
+  --surface-radius: 18px;
+  --surface-border: rgba(255, 174, 92, 0.22);
+  --surface-glow: 0 18px 40px -26px rgba(255, 138, 40, 0.55);
+  --surface-tint: rgba(255, 170, 90, 0.05);
+}
+
+html[data-style="warm"] body {
+  background:
+    radial-gradient(1000px 760px at 8% -12%, rgba(255, 190, 110, 0.18), transparent 58%),
+    radial-gradient(900px 700px at 100% 4%, rgba(255, 122, 40, 0.14), transparent 56%),
+    radial-gradient(900px 760px at 50% 118%, rgba(255, 90, 60, 0.1), transparent 62%),
+    #140a06;
+}
+
+/* OLED — true black, flat panels, no glow. */
+html[data-style="oled"] {
+  --surface-radius: 12px;
+  --surface-border: rgba(255, 255, 255, 0.07);
+  --surface-glow: none;
+  --surface-tint: rgba(255, 255, 255, 0.02);
+}
+
+html[data-style="oled"] body {
+  background: #000000;
+}
+
+html[data-style="oled"] .aurora {
+  display: none;
+}
+
+html[data-style="oled"] :is([class*="card"], [class*="panel"], [class*="modal"], [class*="sheet"], [class*="glass"]) {
+  background-color: var(--surface-tint);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+html[data-style="oled"] .style-tile-preview,
+html[data-style="oled"] .palette-swatch {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+}
+
+/* ============================================================
+   PERFORMANCE LAYER — smooth home-screen scrolling
+   Mass lists/cards get a cheap dense gradient instead of a live
+   backdrop blur. Real blur stays only on fixed panels
+   (mini-player, sidebar, modals, sheets, popovers).
+   ============================================================ */
+
+html[data-style] :is(.media-card, .playlist-card, .track-row, .mood-chip, .genre-pill, .wave-queue-row),
+:is(.media-card, .playlist-card, .track-row, .mood-chip, .genre-pill, .wave-queue-row) {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  transition:
+    transform 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 120ms ease,
+    border-color 120ms ease,
+    opacity 120ms ease !important;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Dense translucent fallback instead of a live blur. Lower specificity so
+   accent/active gradients (e.g. the current track row) still win. */
+:is(.media-card, .playlist-card, .track-row, .mood-chip, .genre-pill, .wave-queue-row) {
+  background-image: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.055) 0%,
+    rgba(255, 255, 255, 0.012) 100%
+  );
+}
+
+/* Only transform/opacity animate; skip layout & paint work. */
+html[data-style] :is(.media-card, .playlist-card, .track-row, .mood-chip, .genre-pill, .wave-queue-row):active,
+:is(.media-card, .playlist-card, .track-row, .mood-chip, .genre-pill, .wave-queue-row):active {
+  transform: scale(0.97);
+}
+
+/* Native render virtualization: off-screen rows are skipped entirely. */
+.media-card,
+.playlist-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 210px;
+}
+
+.track-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 62px;
+}
+
+/* Minimized / backgrounded window: freeze every decorative animation. */
+html.app-hidden *,
+html.app-hidden *::before,
+html.app-hidden *::after {
+  animation-play-state: paused !important;
+  transition-duration: 0s !important;
+}
+

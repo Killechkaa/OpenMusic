@@ -1,4 +1,4 @@
-import { PutObjectCommand } from '@aws-sdk/client-s3';
+import { HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { s3Client, BUCKET_NAME } from './s3.js';
 import { db } from './db.js';
 
@@ -74,6 +74,24 @@ const DEMO_TRACKS: DemoSpec[] = [
     ],
   },
 ];
+
+async function s3ObjectExists(key: string): Promise<boolean> {
+  try {
+    await s3Client.send(
+      new HeadObjectCommand({ Bucket: BUCKET_NAME, Key: key })
+    );
+    return true;
+  } catch (err: any) {
+    if (
+      err?.name === 'NoSuchKey' ||
+      err?.name === 'NotFound' ||
+      err?.$metadata?.httpStatusCode === 404
+    ) {
+      return false;
+    }
+    throw err;
+  }
+}
 
 function noteToFreq(note: number): number {
   return 440 * Math.pow(2, (note - 69) / 12);
@@ -271,30 +289,34 @@ export async function seedDemoTracks(): Promise<void> {
   if (process.env.SEED_DEMO_TRACKS === '0') return;
 
   for (const spec of DEMO_TRACKS) {
-    if (db.tracks.findById(spec.id)) continue;
-
-    const wav = renderTrack(spec);
     const filename = `${spec.id}.wav`;
     const s3Key = `tracks/${filename}`;
 
-    await s3Client.send(new PutObjectCommand({
-      Bucket: BUCKET_NAME,
-      Key: s3Key,
-      Body: wav,
-      ContentType: 'audio/wav',
-    }));
+    const inS3 = await s3ObjectExists(s3Key);
+    const inDb = db.tracks.findById(spec.id);
 
-    db.tracks.create({
-      id: spec.id,
-      title: spec.title,
-      artist: spec.artist,
-      filename,
-      s3Key,
-      userId: 'system',
-      createdAt: new Date().toISOString(),
-    });
+    if (!inS3) {
+      const wav = renderTrack(spec);
+      await s3Client.send(new PutObjectCommand({
+        Bucket: BUCKET_NAME,
+        Key: s3Key,
+        Body: wav,
+        ContentType: 'audio/wav',
+      }));
+    }
 
-    console.log(`[Seed] Added demo track: ${spec.title} (${(wav.length / 1024 / 1024).toFixed(1)} MB)`);
+    if (!inDb) {
+      db.tracks.create({
+        id: spec.id,
+        title: spec.title,
+        artist: spec.artist,
+        filename,
+        s3Key,
+        userId: 'system',
+        createdAt: new Date().toISOString(),
+      });
+      console.log(`[Seed] Added demo track: ${spec.title}`);
+    }
   }
 
   for (const playlist of DEMO_PLAYLISTS) {

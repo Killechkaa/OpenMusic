@@ -56,6 +56,9 @@ export async function apiFetch(
   init: RequestInit = {},
   timeoutMs = 15000,
 ): Promise<Response> {
+  if (isNativeApp() && !apiBase) {
+    throw new Error('Укажите адрес сервера OpenMusic в настройках');
+  }
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   const external = init.signal;
@@ -103,6 +106,24 @@ export async function probeBackend(url: string, timeoutMs = 6000): Promise<{ ok:
 
 const CACHE_PREFIX = 'openmusic_cache:';
 const CACHE_MAX_ENTRIES = 80;
+
+// In-memory mirror of the localStorage LRU. A repeated catalog/search request
+// is served synchronously, before any network work starts.
+const memoryCache = new Map<string, { at: number; value: unknown }>();
+
+function memorySet(key: string, entry: { at: number; value: unknown }): void {
+  if (memoryCache.has(key)) memoryCache.delete(key);
+  memoryCache.set(key, entry);
+  while (memoryCache.size > CACHE_MAX_ENTRIES) {
+    const oldest = memoryCache.keys().next().value;
+    if (oldest === undefined) break;
+    memoryCache.delete(oldest);
+  }
+}
+
+function memoryGet(key: string): { at: number; value: unknown } | null {
+  return memoryCache.get(key) || null;
+}
 
 function cacheStamp(raw: string | null): number {
   try {
@@ -155,20 +176,28 @@ export function storeCachedItem(
 }
 
 export function cacheSet<T>(key: string, value: T): void {
+  const fullKey = `${CACHE_PREFIX}${key}`;
+  const entry = { at: Date.now(), value };
+  memorySet(fullKey, entry);
   storeCachedItem(
-    `${CACHE_PREFIX}${key}`,
+    fullKey,
     CACHE_PREFIX,
-    JSON.stringify({ at: Date.now(), value }),
+    JSON.stringify(entry),
   );
 }
 
 export function cacheGet<T>(key: string): { at: number; value: T } | null {
+  const fullKey = `${CACHE_PREFIX}${key}`;
+  const fromMemory = memoryGet(fullKey);
+  if (fromMemory) return { at: fromMemory.at, value: fromMemory.value as T };
   try {
-    const raw = localStorage.getItem(`${CACHE_PREFIX}${key}`);
+    const raw = localStorage.getItem(fullKey);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || !('value' in parsed)) return null;
-    return { at: Number(parsed.at) || 0, value: parsed.value as T };
+    const entry = { at: Number(parsed.at) || 0, value: parsed.value as T };
+    memorySet(fullKey, entry);
+    return entry;
   } catch {
     return null;
   }
@@ -221,6 +250,17 @@ export interface CatalogSection {
   tracks: Track[];
 }
 
+const CATALOG_CACHE_TTL = 5 * 60 * 1000;
+const SEARCH_CACHE_TTL = 10 * 60 * 1000;
+
+function cacheIsFresh(at: number, ttl: number): boolean {
+  return at > 0 && Date.now() - at < ttl;
+}
+
+function isOffline(): boolean {
+  return typeof navigator !== 'undefined' && !navigator.onLine;
+}
+
 export async function fetchCatalogSections(limit = 50): Promise<CatalogSection[]> {
   const response = await apiFetch(`/api/catalog/sections?limit=${Math.min(Math.max(limit, 1), 100)}`, {}, 25000);
   const data = await response.json().catch(() => ({}));
@@ -248,6 +288,12 @@ export async function loadCatalog(options: {
   const limit = options.limit ?? 50;
   const cacheKey = options.cacheKey || `catalog:${options.genre || 'trending'}:${limit}`;
 
+  // Instant repeat: a fresh memory/localStorage entry wins over the network.
+  const cached = cacheGet<Track[]>(cacheKey);
+  if (cached?.value?.length && (cacheIsFresh(cached.at, CATALOG_CACHE_TTL) || isOffline())) {
+    return { tracks: cached.value, source: 'cache', cachedAt: cached.at };
+  }
+
   try {
     const tracks = options.genre
       ? await fetchCatalogGenre(options.genre, limit)
@@ -260,10 +306,12 @@ export async function loadCatalog(options: {
     console.warn('Catalog request failed:', err);
   }
 
-  const cached = cacheGet<Track[]>(cacheKey)
+  const fallback = cached
     || cacheGet<Track[]>('catalog:trending:50')
     || cacheGet<Track[]>('catalog:trending:40');
-  if (cached) return { tracks: cached.value, source: 'cache', cachedAt: cached.at };
+  if (fallback?.value) {
+    return { tracks: fallback.value, source: 'cache', cachedAt: fallback.at };
+  }
   return { tracks: [], source: 'cache' };
 }
 
@@ -271,6 +319,10 @@ export async function loadCatalogSections(
   limit = 50
 ): Promise<{ sections: CatalogSection[]; source: CatalogSource; cachedAt?: number }> {
   const cacheKey = `catalog:sections:${limit}`;
+  const cached = cacheGet<CatalogSection[]>(cacheKey);
+  if (cached?.value?.length && (cacheIsFresh(cached.at, CATALOG_CACHE_TTL) || isOffline())) {
+    return { sections: cached.value, source: 'cache', cachedAt: cached.at };
+  }
   try {
     const sections = await fetchCatalogSections(limit);
     if (sections.length) {
@@ -280,9 +332,56 @@ export async function loadCatalogSections(
   } catch (err) {
     console.warn('Catalog sections request failed:', err);
   }
-  const cached = cacheGet<CatalogSection[]>(cacheKey);
-  if (cached) return { sections: cached.value, source: 'cache', cachedAt: cached.at };
+  if (cached?.value) {
+    return { sections: cached.value, source: 'cache', cachedAt: cached.at };
+  }
   return { sections: [], source: 'cache' };
+}
+
+/**
+ * Extra tracks whose cached lyrics contain the query. The lyrics cache keeps
+ * entries under `openmusic_lyrics_fast:<artist - title>`, so we can turn a
+ * matched line into a playable streaming track without any network call.
+ */
+function searchCachedLyrics(query: string): Track[] {
+  const needle = query.trim().toLowerCase();
+  if (needle.length < 4 || typeof localStorage === 'undefined') return [];
+  const matches: Track[] = [];
+  try {
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const storageKey = localStorage.key(i);
+      if (!storageKey || !storageKey.startsWith(LYRICS_CACHE_PREFIX)) continue;
+      const raw = localStorage.getItem(storageKey);
+      if (!raw) continue;
+      let entry: any;
+      try { entry = JSON.parse(raw); } catch { continue; }
+      const result = entry?.result || entry;
+      const plain = typeof result?.plain === 'string' ? result.plain : '';
+      const lines = Array.isArray(result?.lines)
+        ? result.lines.map((line: any) => String(line?.text || '')).join('\n')
+        : '';
+      if (!`${plain}\n${lines}`.toLowerCase().includes(needle)) continue;
+
+      const name = storageKey.slice(LYRICS_CACHE_PREFIX.length);
+      const sep = name.indexOf(' - ');
+      const artist = sep > 0 ? name.slice(0, sep) : 'Неизвестный исполнитель';
+      const title = sep > 0 ? name.slice(sep + 3) : name;
+      matches.push({
+        id: `lyrics:${name}`,
+        title,
+        artist,
+        filename: '',
+        s3Key: '',
+        userId: '',
+        createdAt: '',
+        source: 'stream',
+        lyricsMatch: true,
+      } as unknown as Track);
+    }
+  } catch {
+    return [];
+  }
+  return matches.slice(0, 12);
 }
 
 export async function searchCatalogCached(
@@ -290,16 +389,34 @@ export async function searchCatalogCached(
   limit = 50
 ): Promise<{ tracks: Track[]; source: CatalogSource }> {
   const cacheKey = `search:${query.toLowerCase()}:${limit}`;
+  const cached = cacheGet<Track[]>(cacheKey);
+  const localMatches = searchCachedLyrics(query);
+  const mergeLocal = (tracks: Track[]): Track[] => {
+    if (!localMatches.length) return tracks;
+    const seen = new Set(tracks.map((track) => `${track.artist} - ${track.title}`.toLowerCase()));
+    return [
+      ...tracks,
+      ...localMatches.filter((track) => {
+        const key = `${track.artist} - ${track.title}`.toLowerCase();
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      }),
+    ].slice(0, limit);
+  };
+
+  if (cached?.value?.length && (cacheIsFresh(cached.at, SEARCH_CACHE_TTL) || isOffline())) {
+    return { tracks: mergeLocal(cached.value), source: 'cache' };
+  }
   try {
     const tracks = await searchCatalog(query, limit);
     if (tracks.length) cacheSet(cacheKey, tracks);
-    return { tracks, source: 'backend' };
+    return { tracks: mergeLocal(tracks), source: 'backend' };
   } catch (err) {
     console.warn('Catalog search failed:', err);
   }
-  const cached = cacheGet<Track[]>(cacheKey);
-  if (cached) return { tracks: cached.value, source: 'cache' };
-  return { tracks: [], source: 'cache' };
+  if (cached?.value) return { tracks: mergeLocal(cached.value), source: 'cache' };
+  return { tracks: localMatches, source: 'cache' };
 }
 
 /** Track that is played through the streaming endpoint (metadata card). */
@@ -608,4 +725,199 @@ export async function fetchWave(profile: TasteProfile, limit = 30): Promise<Trac
   }
   if (!Array.isArray(data?.tracks)) throw new Error('Некорректный ответ волны');
   return data.tracks as Track[];
+}
+
+// ---------------------------------------------------------------------------
+// Lyrics: memory + bounded localStorage cache (60 tracks) and instant prefetch
+// ---------------------------------------------------------------------------
+
+export interface LyricLine {
+  time: number;
+  text: string;
+}
+
+export interface LyricsResult {
+  lines: LyricLine[];
+  plain: string;
+  instrumental: boolean;
+  source: 'lrclib' | 'backend' | 'none';
+}
+
+const LYRICS_CACHE_PREFIX = 'openmusic_lyrics_fast:';
+const LYRICS_CACHE_MAX = 60;
+const LYRICS_REQUEST_TIMEOUT = 7000;
+const LRC_TIME_RE = /\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
+
+const EMPTY_LYRICS: LyricsResult = { lines: [], plain: '', instrumental: false, source: 'none' };
+const lyricsMemo = new Map<string, LyricsResult>();
+const lyricsInflight = new Map<string, Promise<LyricsResult>>();
+
+function lyricsCacheKey(track: Track): string {
+  return `${String(track.artist || 'unknown').trim()} - ${String(track.title || 'untitled').trim()}`
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+export function parseLrcText(raw: string): LyricLine[] {
+  if (!raw) return [];
+  const lines: LyricLine[] = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const stamps: number[] = [];
+    LRC_TIME_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = LRC_TIME_RE.exec(rawLine))) {
+      const minutes = parseInt(match[1], 10);
+      const seconds = parseInt(match[2], 10);
+      const fraction = match[3] ? parseInt(match[3].padEnd(3, '0'), 10) / 1000 : 0;
+      stamps.push(minutes * 60 + seconds + fraction);
+    }
+    if (!stamps.length) continue;
+    const text = rawLine.replace(LRC_TIME_RE, '').trim();
+    if (!text) continue;
+    for (const time of stamps) lines.push({ time, text });
+  }
+  lines.sort((a, b) => a.time - b.time);
+  return lines;
+}
+
+function normalizeLyrics(result: Partial<LyricsResult> | null | undefined): LyricsResult | null {
+  if (!result) return null;
+  const lines = Array.isArray(result.lines)
+    ? result.lines
+        .filter((line) => line && Number.isFinite(line.time) && typeof line.text === 'string')
+        .map((line) => ({ time: Number(line.time), text: String(line.text) }))
+        .sort((a, b) => a.time - b.time)
+    : [];
+  const plain = typeof result.plain === 'string' ? result.plain : '';
+  if (!lines.length && !plain && !result.instrumental) return null;
+  return {
+    lines,
+    plain,
+    instrumental: !!result.instrumental,
+    source: result.source === 'lrclib' || result.source === 'backend' ? result.source : 'none',
+  };
+}
+
+function parseLyricsPayload(data: any, source: 'lrclib' | 'backend'): LyricsResult | null {
+  if (!data || typeof data !== 'object') return null;
+  const synced = String(
+    data.syncedLyrics || data.synced_lyrics || data.synced || '',
+  );
+  const plain = String(data.plainLyrics || data.plain_lyrics || data.plain || '');
+  const lines = Array.isArray(data.lines)
+    ? normalizeLyrics({
+        lines: data.lines,
+        plain,
+        instrumental: !!data.instrumental,
+        source,
+      })
+    : normalizeLyrics({
+        lines: parseLrcText(synced),
+        plain,
+        instrumental: !!data.instrumental,
+        source,
+      });
+  return lines;
+}
+
+function readLyricsCache(key: string): LyricsResult | null {
+  try {
+    const raw = localStorage.getItem(`${LYRICS_CACHE_PREFIX}${key}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return normalizeLyrics(parsed?.result);
+  } catch {
+    return null;
+  }
+}
+
+function rememberLyrics(key: string, result: LyricsResult): void {
+  if (lyricsMemo.has(key)) lyricsMemo.delete(key);
+  lyricsMemo.set(key, result);
+  while (lyricsMemo.size > LYRICS_CACHE_MAX) {
+    const oldest = lyricsMemo.keys().next().value;
+    if (oldest === undefined) break;
+    lyricsMemo.delete(oldest);
+  }
+  try {
+    storeCachedItem(
+      `${LYRICS_CACHE_PREFIX}${key}`,
+      LYRICS_CACHE_PREFIX,
+      JSON.stringify({ at: Date.now(), result }),
+      LYRICS_CACHE_MAX,
+    );
+  } catch {
+    /* storage is full — memory cache still works */
+  }
+}
+
+/** Return lyrics synchronously if they are already cached (0 ms path). */
+export function getCachedLyrics(track: Track | null | undefined): LyricsResult | null {
+  if (!track) return null;
+  const key = lyricsCacheKey(track);
+  const inMemory = lyricsMemo.get(key);
+  if (inMemory) return inMemory;
+  const stored = readLyricsCache(key);
+  if (stored) {
+    if (lyricsMemo.has(key)) lyricsMemo.delete(key);
+    lyricsMemo.set(key, stored);
+    return stored;
+  }
+  return null;
+}
+
+/**
+ * Load lyrics with an instant cache hit, then the backend proxy, then the
+ * direct lrclib fallback. Concurrent calls for one track share a promise.
+ */
+export async function fetchTrackLyrics(track: Track): Promise<LyricsResult> {
+  const cached = getCachedLyrics(track);
+  if (cached) return cached;
+
+  const key = lyricsCacheKey(track);
+  const pending = lyricsInflight.get(key);
+  if (pending) return pending;
+
+  const job = (async (): Promise<LyricsResult> => {
+    const params = new URLSearchParams({
+      artist: track.artist || '',
+      title: track.title || '',
+    });
+    if (typeof track.duration === 'number' && track.duration > 5) {
+      params.set('duration', String(Math.round(track.duration)));
+    }
+
+    let parsed: LyricsResult | null = null;
+    try {
+      const response = await apiFetch(`/api/lyrics?${params.toString()}`, {}, LYRICS_REQUEST_TIMEOUT);
+      if (response.ok) {
+        parsed = parseLyricsPayload(await response.json().catch(() => null), 'backend');
+      }
+    } catch {
+      /* backend unreachable — use the public database below */
+    }
+
+    if (!parsed) {
+      try {
+        const direct = await import('./lyrics');
+        parsed = normalizeLyrics(await direct.fetchLyrics(track));
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const final = parsed || EMPTY_LYRICS;
+    rememberLyrics(key, final);
+    return final;
+  })().finally(() => lyricsInflight.delete(key));
+
+  lyricsInflight.set(key, job);
+  return job;
+}
+
+/** Fire-and-forget warm-up started as soon as the track starts playing. */
+export function prefetchLyrics(track: Track | null | undefined): void {
+  if (!track) return;
+  if (getCachedLyrics(track)) return;
+  void fetchTrackLyrics(track).catch(() => {});
 }

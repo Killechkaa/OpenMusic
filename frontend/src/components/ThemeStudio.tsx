@@ -11,6 +11,15 @@ import {
   serializeTheme,
 } from '../themes';
 import { Toggle } from '../Toggle';
+import {
+  PALETTES,
+  SURFACE_STYLES,
+  applyPalette,
+  applySurfaceStyle,
+  getStoredPaletteId,
+  getStoredSurfaceStyle,
+} from '../appearance';
+import type { ColorPalette, SurfaceStyleId } from '../appearance';
 
 interface ThemeStudioProps {
   themeId: string;
@@ -28,6 +37,8 @@ const COLOR_FIELDS: Array<{ key: keyof ThemeColors; label: string }> = [
 ];
 
 const MAX_IMAGE_BYTES = 2_000_000;
+
+/* surface styles & palettes live in ../appearance (shared with SettingsModal) */
 
 function downloadJson(theme: CustomTheme): void {
   const blob = new Blob([serializeTheme(theme)], { type: 'application/json' });
@@ -80,6 +91,8 @@ function hexAlpha(hex: string, alpha: number): string {
 
 export const ThemeStudio: React.FC<ThemeStudioProps> = ({ themeId, customThemes, onApply }) => {
   const [editor, setEditor] = useState<CustomTheme | null>(null);
+  const [surfaceStyle, setSurfaceStyle] = useState<SurfaceStyleId>(getStoredSurfaceStyle);
+  const [paletteId, setPaletteId] = useState<string>(getStoredPaletteId);
   const [notice, setNotice] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
   const importRef = useRef<HTMLInputElement | null>(null);
   const imageRef = useRef<HTMLInputElement | null>(null);
@@ -91,6 +104,16 @@ export const ThemeStudio: React.FC<ThemeStudioProps> = ({ themeId, customThemes,
 
   const selectTheme = (id: string) => {
     onApply({ themeId: id });
+  };
+
+  const pickStyle = (id: SurfaceStyleId) => {
+    setSurfaceStyle(id);
+    applySurfaceStyle(id);
+  };
+
+  const pickPalette = (palette: ColorPalette) => {
+    setPaletteId(palette.id);
+    applyPalette(palette);
   };
 
   const openNew = () => {
@@ -227,6 +250,44 @@ export const ThemeStudio: React.FC<ThemeStudioProps> = ({ themeId, customThemes,
           ))}
         </div>
       )}
+
+      <div className="field">
+        <span className="field-label">Стиль поверхности</span>
+        <div className="style-grid">
+          {SURFACE_STYLES.map((style) => (
+            <button
+              key={style.id}
+              type="button"
+              onClick={() => pickStyle(style.id)}
+              className={`style-tile style-tile-${style.id} ${surfaceStyle === style.id ? 'selected' : ''}`}
+            >
+              <span className="style-tile-preview" />
+              <span className="style-tile-name">{style.name}</span>
+              <span className="style-tile-tag">{style.tag}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="field">
+        <span className="field-label">Цветовая палитра</span>
+        <div className="palette-grid">
+          {PALETTES.map((palette) => (
+            <button
+              key={palette.id}
+              type="button"
+              onClick={() => pickPalette(palette)}
+              className={`palette-chip ${paletteId === palette.id ? 'selected' : ''}`}
+            >
+              <span
+                className="palette-swatch"
+                style={{ background: `linear-gradient(135deg, ${palette.accent}, ${palette.accent2})` }}
+              />
+              <span className="palette-chip-name">{palette.name}</span>
+            </button>
+          ))}
+        </div>
+      </div>
 
       {!editor && (
         <div className="theme-actions-row">

@@ -4,7 +4,7 @@ import {
   SkipBack, SkipForward, Sparkles, Volume2, VolumeX,
 } from 'lucide-react';
 import type { Track } from '../types';
-import { fetchLyrics, LyricsResult } from '../lyrics';
+import { fetchTrackLyrics, getCachedLyrics, type LyricsResult } from '../api';
 
 export type FullPlayerTab = 'player' | 'lyrics';
 
@@ -158,14 +158,32 @@ function formatTime(secs: number): string {
 }
 
 function useLyrics(track: Track | null, enabled: boolean) {
-  const [state, setState] = useState<{ loading: boolean; data: LyricsResult | null }>({ loading: false, data: null });
+  const [state, setState] = useState<{ loading: boolean; data: LyricsResult | null }>(() => {
+    const cached = track ? getCachedLyrics(track) : null;
+    return { loading: !cached && !!track && enabled, data: cached };
+  });
   useEffect(() => {
-    if (!track || !enabled) return;
+    if (!track) {
+      setState({ loading: false, data: null });
+      return;
+    }
+    // Cached lyrics render on the very first frame, without a spinner.
+    const cached = getCachedLyrics(track);
+    if (cached) {
+      setState({ loading: false, data: cached });
+      return;
+    }
+    if (!enabled) {
+      setState({ loading: false, data: null });
+      return;
+    }
     let alive = true;
     setState({ loading: true, data: null });
-    void fetchLyrics(track)
+    void fetchTrackLyrics(track)
       .then((data) => { if (alive) setState({ loading: false, data }); })
-      .catch(() => { if (alive) setState({ loading: false, data: { lines: [], plain: '', instrumental: false, source: 'none' } }); });
+      .catch(() => {
+        if (alive) setState({ loading: false, data: { lines: [], plain: '', instrumental: false, source: 'none' } });
+      });
     return () => { alive = false; };
   }, [track?.id, track?.artist, track?.title, enabled]);
   return state;
@@ -185,6 +203,123 @@ export const FullPlayer: React.FC<FullPlayerProps> = (props) => {
   const lyricsRef = useRef<HTMLDivElement | null>(null);
   const activeLineRef = useRef<HTMLParagraphElement | null>(null);
   const touchRef = useRef<{ x: number; y: number; time: number } | null>(null);
+  const ambientRef = useRef<HTMLDivElement | null>(null);
+  const veilRef = useRef<HTMLDivElement | null>(null);
+  const swapDirRef = useRef<'next' | 'prev'>('next');
+  const prevTrackRef = useRef<{ id: string; artwork: string | null } | null>(null);
+  const swapTimerRef = useRef<number | null>(null);
+  const [swapDir, setSwapDir] = useState<'idle' | 'next' | 'prev'>('idle');
+  const [ghost, setGhost] = useState<{ artwork: string; dir: 'next' | 'prev' } | null>(null);
+
+  // Slide the artwork out in the direction of travel and pull the new one in.
+  useEffect(() => {
+    const previous = prevTrackRef.current;
+    prevTrackRef.current = track
+      ? { id: track.id, artwork: track.artwork || track.coverUrl || null }
+      : null;
+    if (!previous || !track || previous.id === track.id) return;
+
+    const dir = swapDirRef.current;
+    setSwapDir(dir);
+    setGhost(previous.artwork ? { artwork: previous.artwork, dir } : null);
+    if (swapTimerRef.current) window.clearTimeout(swapTimerRef.current);
+    swapTimerRef.current = window.setTimeout(() => {
+      setSwapDir('idle');
+      setGhost(null);
+      swapTimerRef.current = null;
+    }, 420);
+  }, [track?.id]);
+
+  useEffect(() => () => {
+    if (swapTimerRef.current) window.clearTimeout(swapTimerRef.current);
+  }, []);
+
+  // Reactive ambient glow: bass drives scale/brightness, mids drive hue.
+  const binsRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
+  useEffect(() => {
+    if (!isOpen || !analyser || !isPlaying) return;
+    const binCount = analyser.frequencyBinCount || 1024;
+    if (!binsRef.current || binsRef.current.length !== binCount) {
+      binsRef.current = new Uint8Array(binCount);
+    }
+    const bins = binsRef.current;
+    let raf = 0;
+    let lastAt = 0;
+    let running = false;
+
+    const tick = (now: number) => {
+      if (!running) return;
+      if (document.hidden) {
+        running = false;
+        raf = 0;
+        return;
+      }
+      raf = window.requestAnimationFrame(tick);
+      if (now - lastAt < 50) return;
+      lastAt = now;
+      analyser.getByteFrequencyData(bins);
+
+      const bassBins = 8;
+      const midBins = 40;
+      let bass = 0;
+      let mid = 0;
+      for (let i = 0; i < bassBins; i += 1) bass += bins[i] || 0;
+      for (let i = bassBins; i < bassBins + midBins; i += 1) mid += bins[i] || 0;
+      bass = Math.min(1, bass / bassBins / 180);
+      mid = Math.min(1, mid / midBins / 200);
+
+      const ambient = ambientRef.current;
+      if (ambient) {
+        ambient.style.transform = `translate3d(0, 0, 0) scale(${1 + bass * 0.25})`;
+        ambient.style.opacity = String(0.44 + bass * 0.3);
+        ambient.style.filter = [
+          `blur(${(78 - bass * 20).toFixed(1)}px)`,
+          `saturate(${Math.round(170 + mid * 90)}%)`,
+          `brightness(${(1 + bass * 0.4).toFixed(2)})`,
+          `hue-rotate(${Math.round(mid * 26 - 13)}deg)`,
+        ].join(' ');
+      }
+      const veil = veilRef.current;
+      if (veil) {
+        veil.style.transform = `translate3d(0, 0, 0) scale(${(1 + mid * 0.05).toFixed(3)})`;
+        veil.style.opacity = String(0.74 + mid * 0.26);
+      }
+    };
+
+    const start = () => {
+      if (running) return;
+      running = true;
+      raf = window.requestAnimationFrame(tick);
+    };
+
+    const stop = () => {
+      running = false;
+      if (raf) window.cancelAnimationFrame(raf);
+      raf = 0;
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+
+    document.addEventListener('visibilitychange', onVisibility);
+    start();
+
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (ambientRef.current) {
+        ambientRef.current.style.transform = '';
+        ambientRef.current.style.opacity = '';
+        ambientRef.current.style.filter = '';
+      }
+      if (veilRef.current) {
+        veilRef.current.style.transform = '';
+        veilRef.current.style.opacity = '';
+      }
+    };
+  }, [isOpen, analyser, isPlaying]);
 
   const activeIndex = useMemo(() => {
     if (!lyrics.data?.lines.length) return -1;
@@ -198,11 +333,10 @@ export const FullPlayer: React.FC<FullPlayerProps> = (props) => {
 
   useEffect(() => {
     if (tab !== 'lyrics' || activeIndex < 0) return;
-    const container = lyricsRef.current;
     const line = activeLineRef.current;
-    if (!container || !line) return;
-    const target = line.offsetTop - container.clientHeight / 2 + line.clientHeight / 2;
-    container.scrollTo({ top: Math.max(0, target), behavior: 'smooth' });
+    if (!line) return;
+    // Center the active karaoke line inside the lyrics scroller.
+    line.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }, [activeIndex, tab]);
 
   useEffect(() => {
@@ -240,8 +374,8 @@ export const FullPlayer: React.FC<FullPlayerProps> = (props) => {
       aria-modal="true"
       aria-label="Полноэкранный плеер"
     >
-      <div className="fp-ambient" aria-hidden="true" />
-      <div className="fp-ambient-veil" aria-hidden="true" />
+      <div ref={ambientRef} className="fp-ambient" aria-hidden="true" />
+      <div ref={veilRef} className="fp-ambient-veil" aria-hidden="true" />
 
       <header className="fp-header">
         <button type="button" className="fp-icon-btn" onClick={onClose} aria-label="Свернуть плеер">
@@ -297,16 +431,30 @@ export const FullPlayer: React.FC<FullPlayerProps> = (props) => {
       >
         {tab === 'player' ? (
           <div className="fp-player-view">
-            <div className={`fp-art ${isPlaying ? 'is-playing' : ''}`}>
-              <div className="fp-art-halo" aria-hidden="true" />
-              {track?.artwork ? (
-                <img src={track.artwork} alt="" draggable={false} />
-              ) : (
-                <div className="fp-art-fallback"><Music size={54} /></div>
+            <div
+              key={track?.id || 'empty'}
+              className={`fp-art-stage ${swapDir !== 'idle' ? `swap-${swapDir}` : ''}`}
+            >
+              <div className={`fp-art ${isPlaying ? 'is-playing' : ''}`}>
+                <div className="fp-art-halo" aria-hidden="true" />
+                {track?.artwork ? (
+                  <img src={track.artwork} alt="" draggable={false} />
+                ) : (
+                  <div className="fp-art-fallback"><Music size={54} /></div>
+                )}
+              </div>
+              {ghost && (
+                <div
+                  key={ghost.artwork}
+                  className={`fp-art-ghost swap-${ghost.dir}`}
+                  aria-hidden="true"
+                >
+                  <img src={ghost.artwork} alt="" draggable={false} />
+                </div>
               )}
             </div>
 
-            <div className="fp-track-meta">
+            <div key={`meta-${track?.id || 'empty'}`} className="fp-track-meta">
               <h2>{track?.title || 'Выберите трек'}</h2>
               <p>{track?.artist || 'OpenMusic'}</p>
               {track?.genre && <span className="fp-genre">{track.genre}</span>}
@@ -338,13 +486,23 @@ export const FullPlayer: React.FC<FullPlayerProps> = (props) => {
               >
                 <Heart size={22} fill={isLiked ? 'currentColor' : 'none'} />
               </button>
-              <button type="button" className="fp-skip" onClick={onPrev} title="Предыдущий">
+              <button
+                type="button"
+                className="fp-skip"
+                onClick={() => { swapDirRef.current = 'prev'; onPrev(); }}
+                title="Предыдущий"
+              >
                 <SkipBack size={24} fill="currentColor" />
               </button>
               <button type="button" className="fp-play" onClick={onPlayPause} title={isPlaying ? 'Пауза' : 'Играть'}>
                 {isPlaying ? <Pause size={30} fill="currentColor" /> : <Play size={30} fill="currentColor" style={{ marginLeft: 3 }} />}
               </button>
-              <button type="button" className="fp-skip" onClick={onNext} title="Следующий">
+              <button
+                type="button"
+                className="fp-skip"
+                onClick={() => { swapDirRef.current = 'next'; onNext(); }}
+                title="Следующий"
+              >
                 <SkipForward size={24} fill="currentColor" />
               </button>
               <button
